@@ -3,9 +3,11 @@ import re
 import threading
 
 import rclpy
-from geometry_msgs.msg import Pose, PoseArray, TransformStamped
+from geometry_msgs.msg import Pose, PoseArray, PoseStamped, TransformStamped, Vector3
 from rclpy.node import Node
 from tf2_msgs.msg import TFMessage
+
+from .types import ObjectEstimate, ObjectType
 
 CUBE_NAME = re.compile(r'^cube_(\d+)$')
 
@@ -17,6 +19,7 @@ class CubeGroundTruth(Node):
         self.declare_parameter('gz_topic', '/world/franka_table/pose/info')
         self.declare_parameter('frame_id', 'world')
         self.declare_parameter('rate_hz', 30.0)
+        self.declare_parameter('cube_size', 0.045)
 
         try:
             import gz.transport13 as transport
@@ -59,6 +62,30 @@ class CubeGroundTruth(Node):
         with self._lock:
             self._cubes = cubes
             self._stamp = (msg.header.stamp.sec, msg.header.stamp.nsec)
+
+    def estimates(self) -> list[ObjectEstimate]:
+        """Return the current cube observations as perception estimates."""
+        with self._lock:
+            cubes = list(self._cubes)
+            stamp = self._stamp
+        if stamp is None:
+            return []
+
+        frame_id = self.get_parameter('frame_id').value
+        size = float(self.get_parameter('cube_size').value)
+        estimates = []
+        for _, name, x, y, z, qx, qy, qz, qw in cubes:
+            pose = PoseStamped()
+            pose.header.frame_id = frame_id
+            pose.header.stamp.sec, pose.header.stamp.nanosec = stamp
+            pose.pose.position.x, pose.pose.position.y, pose.pose.position.z = x, y, z
+            pose.pose.orientation.x, pose.pose.orientation.y = qx, qy
+            pose.pose.orientation.z, pose.pose.orientation.w = qz, qw
+            estimates.append(ObjectEstimate(
+                id=name, label='cube', pose=pose,
+                size=Vector3(x=size, y=size, z=size),
+                kind=ObjectType.CUBE))
+        return estimates
 
     def _publish(self):
         with self._lock:
