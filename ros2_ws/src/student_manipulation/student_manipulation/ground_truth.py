@@ -7,9 +7,9 @@ from geometry_msgs.msg import Pose, PoseArray, PoseStamped, TransformStamped, Ve
 from rclpy.node import Node
 from tf2_msgs.msg import TFMessage
 
-from .types import (CUBE_SIZE_M, GAZEBO_WORLD_NAME, ObjectEstimate,
-                    ObjectType, cube_label)
+from .types import ObjectEstimate, ObjectType, CUBE_SIZE_M, cube_label, GAZEBO_WORLD_NAME
 
+# Constants
 CUBE_NAME = re.compile(r'^cube_(\d+)$')
 
 

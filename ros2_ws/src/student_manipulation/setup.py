@@ -13,5 +13,6 @@ setup(
         'task = student_manipulation.task:main',
         'stack = student_manipulation.stack:main',
         'ground_truth = student_manipulation.ground_truth:main',
+        'spawn_scene = student_manipulation.spawn_scene:main',
     ]},
 )
