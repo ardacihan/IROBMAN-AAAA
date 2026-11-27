@@ -129,8 +129,7 @@ transitions = {
     TaskState.OPEN_GRIPPER : TaskState.DETACH,
     TaskState.DETACH : TaskState.RETREAT,
     TaskState.RETREAT : TaskState.VERIFY,
-    TaskState.VERIFY : TaskState.CHOOSE,
-    TaskState.CHOOSE : TaskState.DONE,
+    TaskState.VERIFY : TaskState.DONE,
 }
 
 def next_state(state: TaskState, ok: bool) -> TaskState:
@@ -388,8 +387,17 @@ class TaskNode(Node):
                     if self.plan.current() is not None:
                         self.state = TaskState.COMPUTE_GRASP   
                         return
-            case(TaskState.DONE | TaskState.FAILED):
+                    else:
+                        self.get_logger().info("All tasks completed successfully.")
+                        self.state = TaskState.DONE
+                        return
+            case(TaskState.DONE):
                 Failed = False
+                self.get_logger().info("Task completed successfully.")
+                return
+            case(TaskState.FAILED):
+                Failed = True
+                self.logger().error("Task failed. Resetting to INIT state.")
                 return
 
         self.state = next_state(self.state, not Failed)
