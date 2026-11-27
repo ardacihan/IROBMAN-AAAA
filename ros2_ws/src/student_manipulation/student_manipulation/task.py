@@ -22,8 +22,6 @@ from .types import (ExecutionResult, Grasp, ObjectEstimate, ObjectType,
 
 
 execution.GRIPPER_MOVE_DURATION_S = 1
-
-
 JOB_TIMEOUT_S = 40.0
 
 class TaskState(Enum):
@@ -54,7 +52,6 @@ class TaskState(Enum):
     # verify result of the transfer
     VERIFY = auto()
     DONE = auto()
-    CHOOSE = auto()
     FAILED = auto()
 
 @dataclass
