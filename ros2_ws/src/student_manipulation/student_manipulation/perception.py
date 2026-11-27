@@ -502,7 +502,6 @@ class PerceptionNode(Node):
         h = pointclouds[0].height
         w = pointclouds[0].width
 
-        # 1. Average XYZ, ignoring invalid measurements.
         t0 = time.perf_counter()
         xyz_sum = np.zeros((h, w, 3), dtype=np.float32)
         counts = np.zeros((h, w), dtype=np.uint16)
@@ -531,7 +530,6 @@ class PerceptionNode(Node):
         )
         t1 = time.perf_counter()
 
-        # 2. Average BGR images.
         color_sum = np.zeros((h, w, 3), dtype=np.uint32)
         for msg in color_images:
             color = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
@@ -542,11 +540,9 @@ class PerceptionNode(Node):
         mean_color = (color_sum // self.batch_size).astype(np.uint8)
         t2 = time.perf_counter()
 
-        # 3. Detect blocks in the averaged image.
         annotated_image, detections = self.detect_blocks(mean_color)
         t3 = time.perf_counter()
 
-        # 4. Reconstruct the averaged cloud in the original camera frame.
         cloud_data = np.zeros((h, w, 16), dtype=np.uint8)
         cloud_float = cloud_data.view(np.float32).reshape(h, w, 4)
         cloud_float[..., :3] = mean_xyz
