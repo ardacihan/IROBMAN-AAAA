@@ -7,8 +7,9 @@ from geometry_msgs.msg import Pose, PoseArray, PoseStamped, TransformStamped, Ve
 from rclpy.node import Node
 from tf2_msgs.msg import TFMessage
 
-from .types import ObjectEstimate, ObjectType
+from .types import ObjectEstimate, ObjectType, CUBE_SIZE_M, cube_label, GAZEBO_WORLD_NAME
 
+# Constants
 CUBE_NAME = re.compile(r'^cube_(\d+)$')
 
 
@@ -16,10 +17,11 @@ class CubeGroundTruth(Node):
 
     def __init__(self):
         super().__init__('cube_ground_truth')
-        self.declare_parameter('gz_topic', '/world/franka_table/pose/info')
+        self.declare_parameter(
+            'gz_topic', f'/world/{GAZEBO_WORLD_NAME}/pose/info')
         self.declare_parameter('frame_id', 'world')
         self.declare_parameter('rate_hz', 30.0)
-        self.declare_parameter('cube_size', 0.045)
+        self.declare_parameter('cube_size', CUBE_SIZE_M)
 
         try:
             import gz.transport13 as transport
@@ -74,15 +76,16 @@ class CubeGroundTruth(Node):
         frame_id = self.get_parameter('frame_id').value
         size = float(self.get_parameter('cube_size').value)
         estimates = []
-        for _, name, x, y, z, qx, qy, qz, qw in cubes:
+        for index, name, x, y, z, qx, qy, qz, qw in cubes:
             pose = PoseStamped()
             pose.header.frame_id = frame_id
             pose.header.stamp.sec, pose.header.stamp.nanosec = stamp
             pose.pose.position.x, pose.pose.position.y, pose.pose.position.z = x, y, z
             pose.pose.orientation.x, pose.pose.orientation.y = qx, qy
             pose.pose.orientation.z, pose.pose.orientation.w = qz, qw
+            label = cube_label(index)
             estimates.append(ObjectEstimate(
-                id=name, label='cube', pose=pose,
+                id=name, label=label, pose=pose,
                 size=Vector3(x=size, y=size, z=size),
                 kind=ObjectType.CUBE))
         return estimates

@@ -81,5 +81,32 @@
       <pose>0.4 0 0 0 0 0</pose>
     </include>
 
+    <!-- Collision-test wall: 30 cm tall, 5 cm thick, spanning the usable table
+         depth (x 0.15..0.90), parallel to the table's left/right sides. -->
+    <model name="test_wall">
+      <static>true</static>
+      <pose>0.525 0 0.95 0 0 0</pose>
+      <link name="link">
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>0.75 0.05 0.30</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>0.75 0.05 0.30</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.5 0.5 0.5 1</ambient>
+            <diffuse>0.5 0.5 0.5 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+
   </world>
 </sdf>

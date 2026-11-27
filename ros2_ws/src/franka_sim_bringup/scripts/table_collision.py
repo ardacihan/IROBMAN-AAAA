@@ -23,9 +23,18 @@ def main():
     pose = Pose()
     pose.position.x, pose.position.z, pose.orientation.w = .525, .775, 1.0
     table.primitives, table.primitive_poses = [box], [pose]
+    wall = CollisionObject(id='test_wall')
+    wall.header.frame_id = 'world'
+    wall.operation = CollisionObject.ADD
+    wall_box = SolidPrimitive(type=SolidPrimitive.BOX,
+                              dimensions=[.75, .05, .30])
+    wall_pose = Pose()
+    wall_pose.position.x, wall_pose.position.z = .525, .95
+    wall_pose.orientation.w = 1.0
+    wall.primitives, wall.primitive_poses = [wall_box], [wall_pose]
     request = ApplyPlanningScene.Request()
     request.scene.is_diff = True
-    request.scene.world.collision_objects = [table]
+    request.scene.world.collision_objects = [table, wall]
     future = client.call_async(request)
     rclpy.spin_until_future_complete(node, future, timeout_sec=15)
     if not future.done() or not future.result().success:

@@ -6,10 +6,17 @@ from moveit_msgs.msg import RobotTrajectory
 from rclpy.action import ActionClient
 from trajectory_msgs.msg import JointTrajectoryPoint
 
-from .types import (ACTION_SERVER_TIMEOUT_S, ARM_ACTION, GRIPPER_ACTION,
-                    GRIPPER_FINGER_COUNT, GRIPPER_FINGER_JOINTS,
-                    GRIPPER_MAX_OPENING_M, GRIPPER_MIN_OPENING_M,
-                    GRIPPER_MOVE_DURATION_S, ExecutionResult, Grasp, Place)
+from .types import ExecutionResult, Grasp, Place
+
+# Execution-specific constants (moved from types.py)
+ACTION_SERVER_TIMEOUT_S = 5.0
+ARM_ACTION = '/fr3_arm_controller/follow_joint_trajectory'
+GRIPPER_ACTION = '/fr3_gripper/follow_joint_trajectory'
+GRIPPER_FINGER_JOINTS = ['fr3_finger_joint1', 'fr3_finger_joint2']
+GRIPPER_FINGER_COUNT = 2
+GRIPPER_MIN_OPENING_M = 0.0
+GRIPPER_MAX_OPENING_M = 0.08
+GRIPPER_MOVE_DURATION_S = 0.2
 
 
 def _send_goal(node: rclpy.node.Node, client: ActionClient,
