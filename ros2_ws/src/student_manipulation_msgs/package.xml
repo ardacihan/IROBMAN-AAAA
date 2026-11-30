@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>student_manipulation_msgs</name>
+  <version>0.0.1</version>
+  <description>Custom planning services for the student manipulation pipeline.</description>
+  <maintainer email="user@todo.todo">Lab team</maintainer>
+  <license>Apache-2.0</license>
+  <buildtool_depend>ament_python</buildtool_depend>
+  <depend>geometry_msgs</depend>
+  <depend>moveit_msgs</depend>
+  <exec_depend>rosidl_default_runtime</exec_depend>
+  <member_of_group>rosidl_interface_packages</member_of_group>
+</package>

@@ -1,0 +1,12 @@
+# Plan the drop of the held object into a slot.
+# ``grasp`` is the grasp returned by PlanGraspObject that picked the object.
+Grasp grasp
+geometry_msgs/PoseStamped slot_pose
+string slot_id
+---
+bool success
+string reason
+geometry_msgs/PoseStamped pre_pose
+geometry_msgs/PoseStamped tcp_pose
+float64 release_opening_m
+moveit_msgs/RobotTrajectory approach_trajectory

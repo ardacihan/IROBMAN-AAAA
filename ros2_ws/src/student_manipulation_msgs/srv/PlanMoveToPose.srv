@@ -1,0 +1,8 @@
+# Plan a path for the TCP to an arbitrary world-frame pose.
+geometry_msgs/Vector3 position
+geometry_msgs/Quaternion orientation
+bool cartesian   # true: straight-line TCP path; false: joint-space path
+---
+bool success
+string reason
+moveit_msgs/RobotTrajectory trajectory
