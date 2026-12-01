@@ -4,31 +4,20 @@ project(student_manipulation_msgs)
 find_package(ament_cmake REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(moveit_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
+find_package(rosidl_default_generators REQUIRED)
 
-add_message_files(
-  FILES
-  Grasp.msg
-  GraspPlan.msg
-  ObjectArray.msg
+rosidl_generate_interfaces(${PROJECT_NAME}
+  "msg/Grasp.msg"
+  "msg/GraspPlan.msg"
+  "msg/ObjectArray.msg"
+  "msg/ObjectEstimate.msg"
+  "srv/PlanGraspObject.srv"
+  "srv/PlanDropObject.srv"
+  "srv/PlanMoveToPose.srv"
+  "srv/SetObjectAttachment.srv"
+  DEPENDENCIES geometry_msgs std_msgs moveit_msgs
 )
 
-add_service_files(
-  FILES
-  PlanGraspObject.srv
-  PlanDropObject.srv
-  PlanMoveToPose.srv
-)
-
-generate_messages(
-  DEPENDENCIES
-  geometry_msgs
-  moveit_msgs
-)
-
-install(DIRECTORY
-  launch
-  msg
-  srv
-  resource
-  .)
+ament_export_dependencies(rosidl_default_runtime)
 ament_package()

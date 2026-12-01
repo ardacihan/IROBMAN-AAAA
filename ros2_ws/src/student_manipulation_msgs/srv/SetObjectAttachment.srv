@@ -1,0 +1,8 @@
+# Attach an object to the robot, or detach it back into the world.
+string object_id
+string link_name                      # empty -> fr3_hand
+bool attach                           # true = attach, false = detach
+geometry_msgs/PoseStamped world_pose  # detach target; empty frame_id -> no re-add
+---
+bool success
+string reason
