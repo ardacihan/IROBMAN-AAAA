@@ -79,6 +79,12 @@ class PlanResult:
 
 
 @dataclass
+class ExecutionResult:
+    ok: bool
+    reason: str = ''
+
+
+@dataclass
 class Grasp:
     object_id: str             # ObjectEstimate.id this grasp refers to
     tcp_pose: PoseStamped      # TCP pose when closed (fr3_hand_tcp in this lab)

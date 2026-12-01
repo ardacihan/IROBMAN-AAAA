@@ -28,7 +28,7 @@ setup(
             'ground_truth = student_manipulation.ground_truth:main',
             'task = student_manipulation.task:main',
             'planning = student_manipulation.planning:main',
-            'execution = student_manipulation.execution:main',
+            'execution = student_manipulation.execution_service:main',
         ],
     },
 )

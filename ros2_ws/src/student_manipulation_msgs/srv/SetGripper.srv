@@ -1,0 +1,6 @@
+# Move the fingers to a total opening and answer when the controller has finished.
+# success does not mean that an object is held.
+float64 opening_m   # sum of both fingers, 0.0 to 0.08
+---
+bool success
+string reason
