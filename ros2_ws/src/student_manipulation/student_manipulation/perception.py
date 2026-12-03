@@ -5,17 +5,21 @@ import os
 import array
 import copy
 import time
+import json
 
 import numpy as np
 import cv2
+from .types import CUBE_SIZE_M, ObjectType, ObjectEstimate
 import rclpy
 
 from rclpy.node import Node
 from rclpy.parameter import Parameter
-
+from std_msgs.msg import String
 from rclpy.executors import MultiThreadedExecutor
+from std_srvs.srv import Trigger
 from sensor_msgs.msg import Image, PointCloud2, CameraInfo
 from cv_bridge import CvBridge
+from geometry_msgs.msg import PoseStamped, Vector3
 
 from tf2_ros import Buffer, TransformListener
 from rclpy.duration import Duration
@@ -42,6 +46,7 @@ class PerceptionNode(Node):
         # Batch configuration
         self.batch = []
         self.batch_size = 5
+        self.capture_requested = False
         self.processing = False
         self.tf_buffer = Buffer()
         self.camera_info = None
@@ -107,6 +112,18 @@ class PerceptionNode(Node):
             output_qos
         )
 
+        self.estimates_pub = self.create_publisher(
+            String,
+            '/student_task/object_estimates',
+            10
+        )
+
+        self.detect_objects_srv = self.create_service(
+            Trigger,
+            '/student_task/detect_objects',
+            self.on_detect_objects
+        )
+
         self.get_logger().info(
             'Perception node initialized - exact integer-second synchronization'
         )
@@ -115,82 +132,86 @@ class PerceptionNode(Node):
         # Intrinsic camera matrix and distortion coefficients. For example fx, fy etc
         self.camera_info = msg
 
+    def on_detect_objects(self, request, response):
+        if self.capture_requested or self.processing:
+            response.success = False
+            response.message = "A capture or processing operation is already in progress."
+            return response
+
+        if self.camera_info is None:
+            response.success = False
+            response.message = "CameraInfo has not been received yet."
+            return response
+
+        self.batch.clear()
+        self.pending_points.clear()
+        self.pending_colors.clear()
+
+        self.capture_requested = True
+
+        response.success = True
+        response.message = (
+            f"Capture started. Waiting for {self.batch_size} synchronized RGB/PointCloud2 pairs."
+        )
+
+        self.get_logger().info(response.message)
+        return response
+
     def on_points(self, msg):
+        if not self.capture_requested:
+            return
+
         sec = msg.header.stamp.sec
         self.pending_points[sec] = msg
         self.try_synchronize(sec)
         self.clean_pending(self.pending_points)
 
     def on_color(self, msg):
+        if not self.capture_requested:
+            return
+
         sec = msg.header.stamp.sec
         self.pending_colors[sec] = msg
         self.try_synchronize(sec)
         self.clean_pending(self.pending_colors)
 
     def try_synchronize(self, sec):
-
-        if sec not in self.pending_points:
+        if not self.capture_requested:
             return
 
-        if sec not in self.pending_colors:
+        if sec not in self.pending_points or sec not in self.pending_colors:
             return
 
         pointcloud = self.pending_points.pop(sec)
         color = self.pending_colors.pop(sec)
 
-        self.get_logger().info(f'Exact synchronized pair | Second: {sec}')
+        self.batch.append((pointcloud, color))
+        self.get_logger().info(
+            f"Capture progress: {len(self.batch)}/{self.batch_size} synchronized pairs"
+        )
 
-        self.on_synchronized_images(pointcloud, color)
-
-        # Remove older unmatched messages. I used the code from rgbd_points
-        self.pending_points = {
-            k: v for k, v in self.pending_points.items()
-            if k > sec
-        }
-
-        self.pending_colors = {
-            k: v for k, v in self.pending_colors.items()
-            if k > sec
-        }
-
-    def clean_pending(self, pending):
-        # Keep only the most recent seconds
-        if len(pending) > self.max_pending:
-
-            oldest = sorted(pending.keys())[:len(pending) - self.max_pending]
-
-            for sec in oldest:
-                del pending[sec]
-
-    def on_synchronized_images(self, pointcloud, color):
-
-        if self.processing:
+        if len(self.batch) < self.batch_size:
             return
 
-        self.batch.append((pointcloud, color))
+        self.capture_requested = False
+        self.processing = True
 
-        self.get_logger().info(f'Batch progress: {len(self.batch)}/{self.batch_size}')
+        try:
+            self.process_batch()
+        except Exception as exc:
+            self.get_logger().error(f"Processing error: {exc}")
+        finally:
+            self.batch.clear()
+            self.pending_points.clear()
+            self.pending_colors.clear()
+            self.processing = False
+            self.get_logger().info("Perception service operation finished.")
 
-        if len(self.batch) == self.batch_size:
-
-            self.processing = True
-
-            try:
-                self.process_batch()
-
-            except Exception as e:
-                self.get_logger().error(
-                    f'Processing error: {e}'
-                )
-
-            finally:
-                self.batch.clear()
-                self.processing = False
-
-                self.get_logger().info(
-                    'Ready for next batch'
-                )
-
+    def clean_pending(self, pending):
+        if len(pending) > self.max_pending:
+            oldest = sorted(pending.keys())[:len(pending) - self.max_pending]
+            for sec in oldest:
+                del pending[sec]
 
     def detect_blocks(self, image):
 
@@ -477,6 +498,91 @@ class PerceptionNode(Node):
             tipLength=0.25
         )
 
+    def build_objects_estimates(self, detections, header):
+        objects = []
+
+        for detection in detections:
+            center = detection.get('center_base')
+            yaw = detection.get('yaw')
+
+            if center is None or yaw is None:
+                continue
+
+            q = Rotation.from_euler('z', yaw).as_quat()
+
+            object_estimate = ObjectEstimate()
+            object_estimate.id = detection["id"]
+            object_estimate.label = detection["color"]
+            object_estimate.size = Vector3(
+                x=float(CUBE_SIZE_M),
+                y=float(CUBE_SIZE_M),
+                z=float(CUBE_SIZE_M)
+            )
+            object_estimate.kind = ObjectType.CUBE
+
+            pose = PoseStamped()
+            pose.header.frame_id = "fr3_link0"
+            pose.header.stamp = header.stamp
+
+            pose.pose.position.x = float(center[0])
+            pose.pose.position.y = float(center[1])
+            pose.pose.position.z = float(center[2])
+
+            pose.pose.orientation.x = float(q[0])
+            pose.pose.orientation.y = float(q[1])
+            pose.pose.orientation.z = float(q[2])
+            pose.pose.orientation.w = float(q[3])
+
+            object_estimate.pose = pose
+            objects.append(object_estimate)
+
+        return objects
+
+    def publish_object_estimates(self, objects):
+        serialized_objects = []
+
+        for obj in objects:
+            pose = obj.pose
+            serialized_objects.append({
+                "id": obj.id,
+                "label": obj.label,
+                "kind": obj.kind.value,
+                "confidence": float(getattr(obj, "confidence", 1.0)),
+                "size": {
+                    "x": float(obj.size.x),
+                    "y": float(obj.size.y),
+                    "z": float(obj.size.z)
+                },
+                "pose": {
+                    "header": {
+                        "frame_id": pose.header.frame_id,
+                        "stamp": {
+                            "sec": int(pose.header.stamp.sec),
+                            "nanosec": int(pose.header.stamp.nanosec)
+                        }
+                    },
+                    "position": {
+                        "x": float(pose.pose.position.x),
+                        "y": float(pose.pose.position.y),
+                        "z": float(pose.pose.position.z)
+                    },
+                    "orientation": {
+                        "x": float(pose.pose.orientation.x),
+                        "y": float(pose.pose.orientation.y),
+                        "z": float(pose.pose.orientation.z),
+                        "w": float(pose.pose.orientation.w)
+                    }
+                }
+            })
+
+        msg = String()
+        msg.data = json.dumps(serialized_objects)
+        self.estimates_pub.publish(msg)
+
+        self.get_logger().info(
+            f"Published {len(objects)} ObjectEstimate(s) on /student_task/object_estimates"
+        )
+
     def process_batch(self):
         total_start = time.perf_counter()
 
@@ -558,11 +664,20 @@ class PerceptionNode(Node):
         mean_cloud.is_dense = False
         mean_cloud.data = array.array('B', cloud_data.tobytes())
 
+        color_counts = {
+            'red': 0,
+            'blue': 0,
+            'green': 0,
+            'yellow': 0
+        }
 
         for detection in detections:
+            color = detection['color']
+            color_counts[color] += 1
+            detection['id'] = f"cube_{color}_{color_counts[color]}"
+
             x, y, box_w, box_h = detection['box']
             object_mask = detection['mask']
-
             roi_xyz = mean_xyz[y:y + box_h, x:x + box_w, :]
             object_points_camera = roi_xyz[object_mask]
 
@@ -610,7 +725,8 @@ class PerceptionNode(Node):
 
                 if pixel is not None:
                     self.draw_center_marker(annotated_image, pixel)
-                    self.draw_yaw(annotated_image, pixel, yaw)
+                    if 'yaw' in detection:
+                        self.draw_yaw(annotated_image, pixel, detection['yaw'])
 
 
         mean_image = self.bridge.cv2_to_imgmsg(
@@ -620,6 +736,10 @@ class PerceptionNode(Node):
 
         self.points_pub.publish(mean_cloud)
         self.image_pub.publish(mean_image)
+
+        object_estimates = self.build_objects_estimates(detections, cloud_header)
+        self.publish_object_estimates(object_estimates)
+
         t4 = time.perf_counter()
 
         # I wrote a lot of logs and debugs to see the blocks perceptions performance. I can delete it later
@@ -653,7 +773,7 @@ class PerceptionNode(Node):
             f'Total: {t4-total_start:.3f}s'
         )
         self.get_logger().info(
-            f'Published averaged data from {self.batch_size} frames'
+            f'Processed and published estimates from {self.batch_size} frames'
         )
 
 
