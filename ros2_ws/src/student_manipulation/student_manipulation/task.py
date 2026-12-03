@@ -11,18 +11,32 @@ from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 
-from student_manipulation_msgs.msg import GraspPlan
+from .ground_truth import CubeGroundTruth 
 from student_manipulation_msgs.srv import (PlanDropObject, PlanGraspObject,
                                            PlanMoveToPose,
                                            SetObjectAttachment)
+from student_manipulation_msgs.msg import (GraspPlan, ObjectArray,
+                                           ObjectEstimate as ObjectEstimateMsg)
 
 from . import execution
 from .types import (ExecutionResult, Grasp, ObjectEstimate, ObjectType,
-                    Place)
+                    Place, GRASP_OPENING_M)
 
+import yaml
+from ament_index_python.packages import get_package_share_directory
+
+STRUCTURE_ORIGIN = (0.45, 0.0, 0.8)    
+
+from .types import OBJECT_TOPIC
 
 execution.GRIPPER_MOVE_DURATION_S = 1
 JOB_TIMEOUT_S = 40.0
+
+KIND_TO_MSG = {
+    ObjectType.CUBE: ObjectArray.CUBE,
+    ObjectType.DRAWER: ObjectArray.DRAWER,
+    ObjectType.TABLE: ObjectArray.TABLE,
+}
 
 class TaskState(Enum):
     """States of one complete cube-placement run."""
@@ -135,15 +149,18 @@ transitions = {
 def next_state(state: TaskState, ok: bool) -> TaskState:
     if not ok:
         return TaskState.FAILED #TODO: refine fail treatment
-
+    
     return transitions[state]
 
 class TaskNode(Node):
 
-    def __init__(self):
+    def __init__(self, perception: CubeGroundTruth):
         sim = os.environ.get('LAB_MODE', 'sim') == 'sim'
         super().__init__('student_task',
                          parameter_overrides=[Parameter('use_sim_time', value=sim)])
+
+        self.perception = perception
+        self._perceive_t0 = None
         
         self.state = TaskState.INIT
         self.plan = TaskPlan()
@@ -171,10 +188,8 @@ class TaskNode(Node):
         self._detach_future = None
 
         self.move_client = self.create_client(PlanMoveToPose, '/plan_move_to_pose')
-        self._lift_future = None
-        self._lift_traj = None
-        self._retreat_future = None
-        self._retreat_traj = None
+        self._mv_future = None
+        self._mv_traj = None
 
         self.drop_client = self.create_client(PlanDropObject, '/plan_drop_object')
         self._drop_future = None
@@ -184,22 +199,31 @@ class TaskNode(Node):
         self.slots_by_id = {s.id: s for s in self.slots}
         self.placed: set[str] = set()
 
-        self.create_timer(0.1, self.tick)
+        self._gripper_ready = False
+
+        self.object_pub = self.create_publisher(ObjectArray, OBJECT_TOPIC, 10)
+        self.create_timer(0.5, self.sync_scene)
+
+        self.create_timer(0.02, self.tick)
         self.get_logger().info('-----FSM initialized-----')
 
 
     def tick(self) -> None:
         """Advance the FSM by one non-blocking step."""
-        self.get_logger().info(f'---[STATE]: {self.state.name}---')
-
+    
         Failed = False
 
         match(self.state):
             case(TaskState.PERCEIVE):
                 self.objects = self.perceive()
-
                 if not self.objects:
+                    if self._perceive_t0 is None:
+                        self._perceive_t0 = time.monotonic()
+                    if time.monotonic() - self._perceive_t0 < 5.0:
+                        return                    
+                    self.get_logger().error("No ground truth detections.")
                     Failed = True
+                self._perceive_t0 = None
             
             case TaskState.PLAN_TASK:
                 self.plan = self.render_plan()
@@ -208,11 +232,20 @@ class TaskNode(Node):
                     Failed = True
             
             case TaskState.COMPUTE_GRASP:
-                candidates = self.compute_grasp()
-                if candidates is None:
-                    return
-                if not candidates:
+                if not self._gripper_ready:
+                    ok = self._run(execution.set_gripper, GRASP_OPENING_M)
+                    if ok is None:
+                        return
+                    if ok:
+                        self._gripper_ready = True
+                        return                     
                     Failed = True
+                else:
+                    candidates = self.compute_grasp()
+                    if candidates is None:
+                        return
+                    if not candidates:
+                        Failed = True
 
             case TaskState.PLAN_PICK:
                 Failed = not self.plan_pick()
@@ -224,7 +257,7 @@ class TaskNode(Node):
                 Failed = not ok
 
             case TaskState.APPROACH:
-                ok = self._run(execution.execute, self.pick_descend)
+                ok = self.move_line(self.grasp.tcp_pose)          
                 if ok is None:
                     return
                 Failed = not ok
@@ -246,33 +279,11 @@ class TaskNode(Node):
                     return
                 Failed = not self._attach_future.result().success
                 self._attach_future = None
-            case(TaskState.LIFT):
-                if self._lift_traj is None:
-                    if self._lift_future is None:
-                        pre = self.pick_plan.pre_pose          
-                        req = PlanMoveToPose.Request()
-                        req.position.x = pre.pose.position.x
-                        req.position.y = pre.pose.position.y
-                        req.position.z = pre.pose.position.z
-                        req.orientation = pre.pose.orientation
-                        req.cartesian = True
-                        self._lift_future = self.move_client.call_async(req)
-                        return
-                    if not self._lift_future.done():
-                        return
-                    resp = self._lift_future.result()
-                    self._lift_future = None
-                    if not resp.success:
-                        Failed = True
-                    else:
-                        self._lift_traj = resp.trajectory
-                        return
-                else:
-                    ok = self._run(execution.execute, self._lift_traj)
-                    if ok is None:
-                        return
-                    self._lift_traj = None
-                    Failed = not ok
+            case TaskState.LIFT:
+                ok = self.move_line(self.pick_plan.pre_pose)     
+                if ok is None:
+                    return
+                Failed = not ok
 
             case(TaskState.PLAN_PLACE):
                 if self._drop_future is None:
@@ -310,15 +321,11 @@ class TaskNode(Node):
                         return
                     Failed = not ok
 
-            case(TaskState.DESCEND):
-                if self.place_plan is None:
-                    self.get_logger().error("No plan found.")
-                    Failed = True
-                else:
-                    ok = self._run(execution.execute, self.place_plan.descend_trajectory)
-                    if ok is None:
-                        return
-                    Failed = not ok
+            case TaskState.DESCEND:
+                ok = self.move_line(self.place_plan.tcp_pose)  
+                if ok is None:
+                    return
+                Failed = not ok
 
             case(TaskState.OPEN_GRIPPER):
                 if self.place_plan is None:
@@ -345,45 +352,18 @@ class TaskNode(Node):
                 Failed = not self._detach_future.result().success
                 self._detach_future = None
     
-            case(TaskState.RETREAT):
-                if self.place_plan is None:
-                    self.get_logger().error("No plan found.")
-                    Failed = True
-
-                elif self._retreat_traj is None:
-                    if self._retreat_future is None:
-                        pre = self.place_plan.pre_pose
-                        req = PlanMoveToPose.Request()
-                        req.position.x = pre.pose.position.x
-                        req.position.y = pre.pose.position.y
-                        req.position.z = pre.pose.position.z
-                        req.orientation = pre.pose.orientation
-                        req.cartesian = True
-                        self._retreat_future = self.move_client.call_async(req)
-                        return
-                    if not self._retreat_future.done():
-                        return
-                    resp = self._retreat_future.result()
-                    self._retreat_future = None
-                    if not resp.success:
-                        self.get_logger().error(f"Retreat failed: {resp.reason}")
-                        Failed = True
-                    else:
-                        self._retreat_traj = resp.trajectory
-                        return
-                    
-                else:
-                    ok = self._run(execution.execute, self._retreat_traj)
-                    if ok is None:
-                        return
-                    self._retreat_traj = None
-                    Failed = not ok
+            case TaskState.RETREAT:
+                ok = self.move_line(self.place_plan.pre_pose)    
+                if ok is None:
+                    return
+                Failed = not ok
 
             case(TaskState.VERIFY):
                 if not self.verify():
                     Failed = True
                 else:
                     self.finish_transfer()
+                    self.objects = self.perceive()
                     if self.plan.current() is not None:
                         self.state = TaskState.COMPUTE_GRASP   
                         return
@@ -391,23 +371,17 @@ class TaskNode(Node):
                         self.get_logger().info("All tasks completed successfully.")
                         self.state = TaskState.DONE
                         return
-            case(TaskState.DONE):
-                Failed = False
-                self.get_logger().info("Task completed successfully.")
-                return
-            case(TaskState.FAILED):
-                Failed = True
-                self.logger().error("Task failed. Resetting to INIT state.")
+            case(TaskState.DONE | TaskState.FAILED):    
                 return
 
         self.state = next_state(self.state, not Failed)
+        
+        self.get_logger().info(f'---[STATE]: {self.state}---')
 
     def perceive(self) -> list[ObjectEstimate]:
         """Capture one synchronized observation and return object estimates."""
 
-        perceptionResult = []  # TODO: Call perception service and fill this list with ObjectEstimate instances
-
-        return perceptionResult
+        return self.perception.estimates()
 
     def render_plan(self) -> TaskPlan:
         """Call ``plan_task`` with the current objects and target slots."""
@@ -446,7 +420,7 @@ class TaskNode(Node):
             request.pose = obj.pose
             request.size = obj.size
 
-            request.kind = obj.kind.value
+            request.kind = KIND_TO_MSG[obj.kind]
 
             self._grasp_future = self.grasp_client.call_async(request)
             self._grasp_object_id = obj.id
@@ -515,8 +489,8 @@ class TaskNode(Node):
         if not self._job.done():
             if time.monotonic() - self._job_started > JOB_TIMEOUT_S:
                 self.get_logger().error("Execution exceeded the time limit.")
+                self._job = None
                 return False
-            return None
 
         job, self._job = self._job, None
         try:
@@ -532,20 +506,12 @@ class TaskNode(Node):
 
 
     def plan_pick(self) -> bool:
-        """Picks the first feasible grasp plan and stores it in ``self.pick_plan``."""
-        plan = next((p for p in self.grasp_plans if p.feasible), None)
-        if plan is None:
+        if not self.grasp_plans:
             self.get_logger().error("No feasible grasp plan found.")
             return False
-
-        approach = plan.approach_trajectory
-        descend = getattr(plan, 'descend_trajectory', None) 
-
-        if not approach.joint_trajectory.points:
+        plan = self.grasp_plans[0]        
+        if not plan.approach_trajectory.joint_trajectory.points:
             self.get_logger().error("Trajectory to pre-grasp is empty.")
-            return False
-        if descend is None or not descend.joint_trajectory.points:
-            self.get_logger().error("Plan without descent trajectory.")
             return False
 
         g = plan.grasp
@@ -554,27 +520,8 @@ class TaskNode(Node):
             pre_offset_m=g.pre_offset_m, opening_m=g.opening_m,
             close_opening_m=g.close_opening_m, attach_link=g.attach_link)
         self.pick_plan = plan
-        self.pick_approach = approach
-        self.pick_descend = descend
-
-        self.get_logger().info(f"Grasp chosen for {self.grasp.object_id}.")
+        self.pick_approach = plan.approach_trajectory
         return True
-    
-    def step_motion(self) -> None:
-        """Plan and execute one motion segment, then update ``last_result``."""
-        if self._job is None:
-            self._job = self._pool.submit(execution.execute, trajectory) #TODO: change to service call when implemented
-            return None
-
-        if not self._job.done():
-            return None
-
-        job, self._job = self._job, None
-        res = job.result()
-        self.last_result = res           
-        if not res.ok:
-            self.get_logger().error(f"Motion failed: {res.reason}")
-        return res.ok
 
     def verify(self) -> bool:
         """Check whether the last transfer achieved its goal."""
@@ -605,17 +552,79 @@ class TaskNode(Node):
         self.grasp_plans = []
         self.pick_plan = None
         self.pick_approach = None
-        self.pick_descend = None
         self.place_plan = None
 
     def build_slots(self) -> list[Slot]:
-        # TODO: Implement the logic to build and return a list of Slot instances based on the task requirements. This could involve reading from a configuration file, defining them programmatically, or any other method suitable for your application.
-        return []
+        """A slot per object is a target position for a cube, with a stable id and colour label."""
+        path = os.path.join(get_package_share_directory('franka_sim_bringup'),
+                            'config', 'cubes_target.yaml')
+        with open(path) as f:
+            data = yaml.safe_load(f)
+
+        size = float(data['cube_size'])
+        ox, oy, oz = STRUCTURE_ORIGIN
+        slots = []
+        for i, block in enumerate(data['blocks']):
+            cx, cy, cz = block['center']
+            pose = PoseStamped()
+            pose.header.frame_id = 'world'
+            pose.pose.position.x = ox + cx
+            pose.pose.position.y = oy + cy
+            pose.pose.position.z = oz + cz      
+            pose.pose.orientation.w = 1.0
+            level = round((cz - size / 2) / size)   
+            slots.append(Slot(id=f'slot_{i}', label=block['color'],
+                            pose=pose, level=level))
+        return slots
+
+    def sync_scene(self) -> None:
+        msg = ObjectArray()
+        for o in self.perception.estimates():
+            m = ObjectEstimateMsg()
+            m.id, m.label = o.id, o.label
+            m.pose, m.size = o.pose, o.size
+            m.kind = KIND_TO_MSG[o.kind]
+            m.confidence = o.confidence
+            msg.objects.append(m)
+        self.object_pub.publish(msg)
+
+    def move_line(self, pose) -> bool | None:
+        """Plan and execute a straight-line motion to ``pose``.
+        Return None if still in progress, True if successful, False if failed."""
+        if self._mv_traj is None:
+            if self._mv_future is None:
+                if not self.move_client.service_is_ready():
+                    return None
+                req = PlanMoveToPose.Request()
+                req.position.x = pose.pose.position.x
+                req.position.y = pose.pose.position.y
+                req.position.z = pose.pose.position.z
+                req.orientation = pose.pose.orientation
+                req.cartesian = True
+                self._mv_future = self.move_client.call_async(req)
+                return None
+            if not self._mv_future.done():
+                return None
+            resp = self._mv_future.result()
+            self._mv_future = None
+            if not resp.success:
+                self.get_logger().error(f"Planning failed: {resp.reason}")
+                return False
+            self._mv_traj = resp.trajectory
+            return None
+
+        ok = self._run(execution.execute, self._mv_traj)
+        if ok is None:
+            return None
+        self._mv_traj = None
+        return ok
 
 def main():
     rclpy.init()
-    node = TaskNode()
+    perception = CubeGroundTruth()
+    node = TaskNode(perception)
     executor = SingleThreadedExecutor()
+    executor.add_node(perception)
     executor.add_node(node)
     try:
         executor.spin()
