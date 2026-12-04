@@ -3,6 +3,7 @@ import rclpy
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 
 from .execution_service import MotionExecutor
+from .ground_truth import CubeGroundTruth
 from .perception import PerceptionNode
 from .planning import MotionPlanner
 from .task import TaskNode
@@ -10,7 +11,8 @@ from .task import TaskNode
 
 def main():
     rclpy.init()
-    nodes = [PerceptionNode(), MotionPlanner(), TaskNode(), MotionExecutor()]
+    nodes = [CubeGroundTruth(), PerceptionNode(publish_objects=False),
+             MotionPlanner(), TaskNode(), MotionExecutor()]
     executor = MultiThreadedExecutor()
     for node in nodes:
         executor.add_node(node)

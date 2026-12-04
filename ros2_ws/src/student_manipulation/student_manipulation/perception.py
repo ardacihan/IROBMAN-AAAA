@@ -37,11 +37,12 @@ from rclpy.qos import (
 
 class PerceptionNode(Node):
 
-    def __init__(self):
+    def __init__(self, publish_objects=True):
 
         sim = os.environ.get('LAB_MODE', 'sim') == 'sim'
         super().__init__('student_perception', parameter_overrides=[Parameter('use_sim_time', value=sim)])
 
+        self.publish_objects = publish_objects
         self.bridge = CvBridge()
 
         # Batch configuration
@@ -601,6 +602,8 @@ class PerceptionNode(Node):
         )
 
     def publish_object_array(self, objects):
+        if not self.publish_objects:
+            return
         message = ObjectArray()
         kinds = {
             ObjectType.CUBE: ObjectArray.CUBE,

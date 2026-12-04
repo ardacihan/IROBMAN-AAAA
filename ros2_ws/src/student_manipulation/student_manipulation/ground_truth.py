@@ -10,7 +10,7 @@ from tf2_msgs.msg import TFMessage
 from .types import CUBE_SIZE_M, OBJECT_TOPIC, ObjectEstimate, ObjectType
 
 CUBE = re.compile(r'^cube_(\d+)$')
-CUBE_LABELS = ('red', 'blue', 'green')
+CUBE_LABELS = ('red', 'green', 'blue')
 KIND_TO_MSG = {
     ObjectType.CUBE: ObjectArray.CUBE,
     ObjectType.DRAWER: ObjectArray.DRAWER,
