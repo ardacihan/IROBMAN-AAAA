@@ -43,6 +43,8 @@ class ObjectEstimate:
     size: Vector3              # full extents in metres
     kind: ObjectType
     confidence: float = 1.0
+    visible: bool = True
+    dirty: bool = False
 
 
 @dataclass

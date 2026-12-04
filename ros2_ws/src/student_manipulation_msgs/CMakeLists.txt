@@ -13,6 +13,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/ObjectArray.msg"
   "msg/ObjectEstimate.msg"
   "srv/ExecutePlannedTrajectory.srv"
+  "srv/GetSceneObjects.srv"
   "srv/PlanDropObject.srv"
   "srv/PlanGraspObject.srv"
   "srv/PlanMoveToPose.srv"

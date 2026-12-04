@@ -11,7 +11,7 @@ The MoveIt planning-scene mirror and attach/detach state live in ``scene.py``.
 """
 import time
 from copy import deepcopy
-from threading import Event, Lock, Thread
+from threading import Event, Thread
 
 import rclpy
 from builtin_interfaces.msg import Duration
@@ -26,15 +26,12 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import JointState
 from shape_msgs.msg import SolidPrimitive
-from student_manipulation_msgs.msg import ObjectArray
 from student_manipulation_msgs.srv import (PlanDropObject, PlanGraspObject,
-                                            PlanMoveToPose,
-                                            SetObjectAttachment)
+                                            PlanMoveToPose)
 from trajectory_msgs.msg import JointTrajectoryPoint
 
-from .scene import SceneManager
-from .types import (OBJECT_TOPIC, PLACE_CLEARANCE_M, PLACE_TCP_OFFSET_M,
-                    ROBOT_ATTACH_LINK, ROBOT_GROUP_NAME, ROBOT_TCP_LINK,
+from .types import (PLACE_CLEARANCE_M, PLACE_TCP_OFFSET_M,
+                    ROBOT_GROUP_NAME, ROBOT_TCP_LINK,
                     ROBOT_TCP_OFFSET_FROM_HAND_M, Grasp, ObjectEstimate,
                     ObjectType, Place, PlanResult)
 from .util import (_blank_plan, _configure_motion, _end_state,
@@ -146,7 +143,6 @@ class MotionPlanner(Node):
     def __init__(self):
         super().__init__('motion_planner')
 
-        self._client_lock = Lock()
         self._joint_positions: dict[str, float] = {}
 
         # Motion scaling parameters (overridable via ROS2 params)
@@ -164,8 +160,6 @@ class MotionPlanner(Node):
         self._client_thread = Thread(target=self._spin_clients, daemon=True)
         self._client_thread.start()
 
-        self.scene = SceneManager(self.get_logger(), self._client_node,
-                                  self._client_lock)
         self._plan_client = self._client_node.create_client(
             GetMotionPlan, '/plan_kinematic_path')
         self._cartesian_client = self._client_node.create_client(
@@ -176,12 +170,7 @@ class MotionPlanner(Node):
             JointState, '/joint_states', self._on_joint_state,
             qos_profile_sensor_data)
 
-        scene_group = MutuallyExclusiveCallbackGroup()
         plan_group = MutuallyExclusiveCallbackGroup()
-        attach_group = MutuallyExclusiveCallbackGroup()
-        self.create_subscription(ObjectArray, OBJECT_TOPIC,
-                                 self.scene.sync, 10,
-                                 callback_group=scene_group)
         self.create_service(PlanGraspObject, '/plan_grasp_object',
                             self._srv_plan_grasp_object,
                             callback_group=plan_group)
@@ -191,9 +180,6 @@ class MotionPlanner(Node):
         self.create_service(PlanMoveToPose, '/plan_move_to_pose',
                             self._srv_plan_move_to_pose,
                             callback_group=plan_group)
-        self.create_service(SetObjectAttachment, '/set_object_attachment',
-                            self._srv_set_object_attachment,
-                            callback_group=attach_group)
 
     # --- lifecycle ----------------------------------------------------------
 
@@ -233,22 +219,8 @@ class MotionPlanner(Node):
         return future.result()
 
     def _call_locked(self, client, request, timeout_s: float):
-        """Serialize with scene updates and wait for a pending sync first."""
-        with self._client_lock:
-            self.scene.wait_for_sync()
-            return self._call(client, request, timeout_s)
-
-    # --- planning scene (state and client live in scene.py) ----------------
-
-    def _attach(self, object_id: str,
-                link_name: str = ROBOT_ATTACH_LINK) -> tuple[bool, str]:
-        """Attach an object to the robot."""
-        return self.scene.attach(object_id, link_name)
-
-    def _detach(self, object_id: str, world_pose: PoseStamped | None = None,
-                link_name: str = ROBOT_ATTACH_LINK) -> tuple[bool, str]:
-        """Detach an object back into the world."""
-        return self.scene.detach(object_id, world_pose, link_name)
+        """Call a MoveIt service with a timeout."""
+        return self._call(client, request, timeout_s)
 
     # --- motion primitives (MoveIt requests) -------------------------------
 
@@ -591,18 +563,6 @@ class MotionPlanner(Node):
             f'plan_move_to_pose cartesian={request.cartesian}: '
             f'{"ok" if plan.ok else plan.reason}, '
             f'{time.monotonic() - started:.2f} s')
-        return response
-
-    def _srv_set_object_attachment(self, request, response):
-        link_name = request.link_name or ROBOT_ATTACH_LINK
-        if request.attach:
-            ok, reason = self._attach(request.object_id, link_name)
-        else:
-            world_pose = (request.world_pose
-                          if request.world_pose.header.frame_id else None)
-            ok, reason = self._detach(request.object_id, world_pose, link_name)
-        response.success = ok
-        response.reason = reason
         return response
 
 

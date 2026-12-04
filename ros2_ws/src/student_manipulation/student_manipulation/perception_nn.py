@@ -27,6 +27,13 @@ sys.path.insert(0, str(TRAINING_DIR))
 
 from fast_gdrnpp import FastGDRNPP, rot6d_to_matrix
 
+COLOR_RANGES = {
+    "red": [(np.array([0, 100, 60]), np.array([10, 255, 255])),
+            (np.array([170, 100, 60]), np.array([180, 255, 255]))],
+    "green": [(np.array([38, 70, 50]), np.array([90, 255, 255]))],
+    "blue": [(np.array([90, 100, 50]), np.array([135, 255, 255]))],
+}
+
 
 class ModelPerceptionNode(Node):
 
@@ -50,14 +57,14 @@ class ModelPerceptionNode(Node):
         self.declare_parameter("camera_info_topic", "/zed_x_mini/rgbd/camera_info")
         self.declare_parameter("output_topic", "/perception/objects")
         self.declare_parameter("target_frame", "fr3_link0")
-        self.declare_parameter("table_z", 0.80)
+        self.declare_parameter("table_z", 0.0)
         self.declare_parameter("model_checkpoint", str(TRAINING_DIR / "fast_gdrnpp_5000.pt"))
         self.declare_parameter("variant", "pico")
         self.declare_parameter("cube_size", 0.045)
         self.declare_parameter("drawer_size_x", 0.195)
         self.declare_parameter("drawer_size_y", 0.225)
         self.declare_parameter("drawer_size_z", 0.195)
-        self.declare_parameter("min_cluster_points", 80)
+        self.declare_parameter("min_cluster_points", 800)
         self.declare_parameter("cube_max_size", 0.09)
         self.declare_parameter("drawer_min_size", 0.12)
 
@@ -116,16 +123,27 @@ class ModelPerceptionNode(Node):
         self.processing = True
         try:
             self.process(image, points)
+        except Exception as exc:
+            self.get_logger().warning(f"processing failed: {exc}")
         finally:
             self.processing = False
 
     def transform_to_target(self, cloud):
-        transform = self.tf_buffer.lookup_transform(
-            self.get_parameter("target_frame").value,
-            cloud.header.frame_id,
-            rclpy.time.Time.from_msg(cloud.header.stamp),
-            timeout=Duration(seconds=1.0),
-        )
+        target = self.get_parameter("target_frame").value
+        try:
+            transform = self.tf_buffer.lookup_transform(
+                target,
+                cloud.header.frame_id,
+                rclpy.time.Time.from_msg(cloud.header.stamp),
+                timeout=Duration(seconds=1.0),
+            )
+        except Exception:
+            transform = self.tf_buffer.lookup_transform(
+                target,
+                cloud.header.frame_id,
+                rclpy.time.Time(),
+                timeout=Duration(seconds=1.0),
+            )
         tr = transform.transform.translation
         q = transform.transform.rotation
         matrix = np.eye(4, dtype=np.float64)
@@ -149,6 +167,24 @@ class ModelPerceptionNode(Node):
         resized = cv2.resize(canvas, (256, 256), interpolation=cv2.INTER_LINEAR)
         rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
         return torch.from_numpy(rgb).permute(2, 0, 1).float() / 255.0
+
+    def cube_color(self, image, center_x, center_y, size):
+        side = int(round(size))
+        x0 = max(0, int(round(center_x - side / 2.0)))
+        y0 = max(0, int(round(center_y - side / 2.0)))
+        x1 = min(image.shape[1], x0 + side)
+        y1 = min(image.shape[0], y0 + side)
+        if x1 <= x0 or y1 <= y0:
+            return "cube"
+        hsv = cv2.cvtColor(image[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+        counts = {}
+        for name, ranges in COLOR_RANGES.items():
+            mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+            for lower, upper in ranges:
+                mask = cv2.bitwise_or(mask, cv2.inRange(hsv, lower, upper))
+            counts[name] = int(cv2.countNonZero(mask))
+        name, count = max(counts.items(), key=lambda item: item[1])
+        return name if count >= 25 else "cube"
 
     def estimate_cubes(self, image, boxes, matrix, intrinsics, stamp):
         if not boxes:
@@ -179,6 +215,12 @@ class ModelPerceptionNode(Node):
             rotation = rot6d_to_matrix(torch.from_numpy(rot6[i:i + 1]))[0].numpy()
             rotation = matrix[:3, :3] @ rotation
             quat = Rotation.from_matrix(rotation).as_quat()
+            size = float(self.get_parameter("cube_size").value)
+            if "position" in box:
+                position = box["position"].copy()
+                if box.get("max_z", 1.0) < 0.08:
+                    position[2] = (float(self.get_parameter("table_z").value)
+                                   + size / 2.0)
             pose = PoseStamped()
             pose.header.frame_id = self.get_parameter("target_frame").value
             pose.header.stamp = stamp
@@ -189,10 +231,9 @@ class ModelPerceptionNode(Node):
             pose.pose.orientation.y = float(quat[1])
             pose.pose.orientation.z = float(quat[2])
             pose.pose.orientation.w = float(quat[3])
-            size = float(self.get_parameter("cube_size").value)
             obj = ObjectEstimate()
             obj.id = f"cube_{i}"
-            obj.label = "cube"
+            obj.label = box.get("color", "cube")
             obj.pose = pose
             obj.size = Vector3(x=size, y=size, z=size)
             obj.kind = ObjectArray.CUBE
@@ -258,7 +299,7 @@ class ModelPerceptionNode(Node):
         table_z = float(self.get_parameter("table_z").value)
         candidate = (
             valid
-            & (points_base[..., 2] > table_z + 0.005)
+            & (points_base[..., 2] > table_z + 0.015)
             & (points_base[..., 0] > 0.2)
             & (points_base[..., 0] < 1.2)
             & (np.abs(points_base[..., 1]) < 0.8)
@@ -277,16 +318,27 @@ class ModelPerceptionNode(Node):
             ys, xs = np.where(labels == index)
             cluster = points_base[ys, xs]
             extent = np.ptp(cluster, axis=0)
+            if float(extent.max()) < 0.02:
+                continue
             if float(extent.max()) >= float(self.get_parameter("drawer_min_size").value):
-                drawer_points.append(cluster)
+                if float(cluster[:, 2].max()) < 0.25:
+                    drawer_points.append(cluster)
                 continue
             if float(extent.max()) > cube_max:
                 continue
+            if float(cluster[:, 2].max()) > 0.20:
+                continue
             size = max(width, height) * 1.5 + 8.0
+            center_x = x + width / 2.0
+            center_y = y + height / 2.0
+            center = (cluster.min(axis=0) + cluster.max(axis=0)) / 2.0
             cube_boxes.append({
-                "center_x": x + width / 2.0,
-                "center_y": y + height / 2.0,
+                "center_x": center_x,
+                "center_y": center_y,
                 "size": size,
+                "color": self.cube_color(image, center_x, center_y, size),
+                "position": center,
+                "max_z": float(cluster[:, 2].max()),
             })
         intrinsics = np.asarray(self.camera_info.k, dtype=np.float64).reshape(3, 3)
         objects = self.estimate_cubes(image, cube_boxes, matrix, intrinsics, image_msg.header.stamp)

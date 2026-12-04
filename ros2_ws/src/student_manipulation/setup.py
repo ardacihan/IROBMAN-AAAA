@@ -1,3 +1,5 @@
+from glob import glob
+
 from setuptools import setup
 
 package_name = 'student_manipulation'
@@ -16,6 +18,10 @@ setup(
             'share/' + package_name,
             ['package.xml']
         ),
+        (
+            'share/' + package_name + '/launch',
+            glob('launch/*.launch.py')
+        ),
     ],
 
     install_requires=['setuptools'],
@@ -31,6 +37,8 @@ setup(
             'ground_truth = student_manipulation.ground_truth:main',
             'main = student_manipulation.main:main',
             'execution = student_manipulation.execution_service:main',
+            'scene_manager = student_manipulation.scene:main',
+            'viz = student_manipulation.viz:main',
         ],
     },
 )

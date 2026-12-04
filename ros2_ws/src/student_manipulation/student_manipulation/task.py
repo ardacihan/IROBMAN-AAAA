@@ -7,21 +7,21 @@ from enum import Enum, auto
 import rclpy
 import tf2_geometry_msgs
 import tf2_ros
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, Quaternion
 from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.time import Time
-from std_srvs.srv import Trigger
 
 from student_manipulation_msgs.srv import (ExecutePlannedTrajectory,
-                                           PlanDropObject, PlanGraspObject,
-                                           PlanMoveToPose, SetGripper,
-                                           SetObjectAttachment)
+                                           GetSceneObjects, PlanDropObject,
+                                           PlanGraspObject, PlanMoveToPose,
+                                           SetGripper, SetObjectAttachment)
 from student_manipulation_msgs.msg import GraspPlan, ObjectArray
 
-from .types import (OBJECT_TOPIC, ExecutionResult, Grasp, ObjectEstimate,
+from .types import (ExecutionResult, Grasp, ObjectEstimate,
                     ObjectType, Place, GRASP_OPENING_M)
+from .util import _quaternion_product
 
 import yaml
 from ament_index_python.packages import get_package_share_directory
@@ -29,6 +29,8 @@ from ament_index_python.packages import get_package_share_directory
 STRUCTURE_ORIGIN = (0.45, 0.25, 0.8)
 
 JOB_TIMEOUT_S = 40.0
+MAX_SWEEPS = 2
+SWEEP_OFFSETS = ((-0.30, -0.4), (0.0, 0.0), (0.30, 0.4), (0.0, 0.0))
 
 KIND_TO_MSG = {
     ObjectType.CUBE: ObjectArray.CUBE,
@@ -44,7 +46,9 @@ class TaskState(Enum):
 
     # communicate with perception and plan
     PERCEIVE = auto()
+    SWEEP = auto()
     PLAN_TASK = auto()
+    CHECK_TARGET = auto()
 
     # approach and pick 
     COMPUTE_GRASP = auto()
@@ -129,7 +133,9 @@ def plan_task(objects: list[ObjectEstimate], slots: list[Slot],
 transitions = {
     TaskState.INIT : TaskState.PERCEIVE, 
     TaskState.PERCEIVE : TaskState.PLAN_TASK,
-    TaskState.PLAN_TASK : TaskState.COMPUTE_GRASP,
+    TaskState.SWEEP : TaskState.PERCEIVE,
+    TaskState.PLAN_TASK : TaskState.CHECK_TARGET,
+    TaskState.CHECK_TARGET : TaskState.COMPUTE_GRASP,
     TaskState.COMPUTE_GRASP : TaskState.PLAN_PICK,
     TaskState.PLAN_PICK : TaskState.EXEC_PICK,
     TaskState.EXEC_PICK : TaskState.APPROACH,
@@ -160,7 +166,13 @@ class TaskNode(Node):
                          parameter_overrides=[Parameter('use_sim_time', value=sim)])
 
         self._perceive_t0 = None
-        self._capture_requested = False
+        self._scene_future = None
+        self._clear_future = None
+        self._sweep_poses = []
+        self._sweep_index = 0
+        self._sweep_attempts = 0
+        self._sweep_next = TaskState.PERCEIVE
+        self._sweep_reference = None
 
         self.state = TaskState.INIT
         self.plan = TaskPlan()
@@ -195,8 +207,8 @@ class TaskNode(Node):
         self.execute_client = self.create_client(
             ExecutePlannedTrajectory, '/execute_planned_trajectory')
         self.gripper_client = self.create_client(SetGripper, '/set_gripper')
-        self.detect_client = self.create_client(
-            Trigger, '/student_task/detect_objects')
+        self.scene_client = self.create_client(
+            GetSceneObjects, '/scene/get_objects')
         self._pending = {}
         self._pending_started = {}
 
@@ -205,13 +217,10 @@ class TaskNode(Node):
         self.placed: set[str] = set()
 
         self._gripper_ready = False
-        self._verify_slot = None
 
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
 
-        self.create_subscription(ObjectArray, OBJECT_TOPIC,
-                                 self._on_objects, 10)
         self.create_timer(0.02, self.tick)
         self.get_logger().info('-----FSM initialized-----')
 
@@ -223,22 +232,63 @@ class TaskNode(Node):
 
         match(self.state):
             case(TaskState.PERCEIVE):
-                self.objects = self.perceive()
-                if not self.objects:
+                objects = self.fetch_objects()
+                if objects is None or not objects:
                     if self._perceive_t0 is None:
                         self._perceive_t0 = time.monotonic()
                     if time.monotonic() - self._perceive_t0 < 5.0:
-                        return                    
+                        return
+                    self._perceive_t0 = None
+                    if (self._sweep_attempts < MAX_SWEEPS
+                            and self.begin_sweep(TaskState.PERCEIVE)):
+                        self._sweep_attempts += 1
+                        self.get_logger().warning(
+                            "No objects detected; sweeping.")
+                        self.state = TaskState.SWEEP
+                        return
                     self.get_logger().error("No object detections.")
                     Failed = True
-                self._perceive_t0 = None
-            
+                else:
+                    self._perceive_t0 = None
+                    self._sweep_attempts = 0
+
+            case(TaskState.SWEEP):
+                result = self.sweep_step()
+                if result is None:
+                    return
+                if not result:
+                    self.get_logger().warning("Sweep motion failed.")
+                self.state = self._sweep_next
+                self.get_logger().info(f'---[STATE]: {self.state}---')
+                return
+
             case TaskState.PLAN_TASK:
                 self.plan = self.render_plan()
             
                 if self.plan.current() is None:
                     Failed = True
-            
+
+            case(TaskState.CHECK_TARGET):
+                objects = self.fetch_objects()
+                if objects is None:
+                    return
+                assignment = self.plan.current()
+                target = next(
+                    (o for o in objects if o.id == assignment.object_id),
+                    None) if assignment is not None else None
+                if target is not None:
+                    if target.visible:
+                        self.get_logger().info(
+                            f"{target.id} confirmed before grasp.")
+                    else:
+                        self.get_logger().warning(
+                            f"{target.id} not seen; using saved pose.")
+                    if target.dirty:
+                        self.get_logger().warning(
+                            f"{target.id} moved since last check.")
+                        self.clear_dirty(target.id)
+                        target.dirty = False
+
             case TaskState.COMPUTE_GRASP:
                 if not self._gripper_ready:
                     ok = self._service_step(
@@ -397,7 +447,7 @@ class TaskNode(Node):
                 else:
                     self.finish_transfer()
                     if self.plan.current() is not None:
-                        self.state = TaskState.COMPUTE_GRASP
+                        self.state = TaskState.CHECK_TARGET
                         return
                     else:
                         self.get_logger().info("All tasks completed successfully.")
@@ -410,40 +460,53 @@ class TaskNode(Node):
         
         self.get_logger().info(f'---[STATE]: {self.state}---')
 
-    def _on_objects(self, message) -> None:
-        self.objects = [
+    def _to_objects(self, message) -> list[ObjectEstimate]:
+        return [
             ObjectEstimate(
-                id=item.id,
-                label=item.label,
-                pose=item.pose,
+                id=item.id, label=item.label, pose=item.pose,
                 size=item.size,
                 kind=KIND_FROM_MSG.get(item.kind, ObjectType.CUBE),
-                confidence=item.confidence)
+                confidence=item.confidence, visible=item.visible,
+                dirty=item.dirty)
             for item in message.objects
         ]
-        self._capture_requested = False
 
-    def _request_capture(self) -> None:
-        if self._capture_requested:
-            return
-        if not self.detect_client.service_is_ready():
-            return
-        future = self.detect_client.call_async(Trigger.Request())
-        future.add_done_callback(self._capture_done)
-        self._capture_requested = True
-
-    def _capture_done(self, future) -> None:
+    def fetch_objects(self) -> list[ObjectEstimate] | None:
+        if self._scene_future is None:
+            if not self.scene_client.service_is_ready():
+                return None
+            request = GetSceneObjects.Request()
+            request.include_missing = True
+            self._scene_future = self.scene_client.call_async(request)
+            return None
+        if not self._scene_future.done():
+            return None
+        future = self._scene_future
+        self._scene_future = None
         try:
-            if not future.result().success:
-                self._capture_requested = False
-        except Exception:
-            self._capture_requested = False
-
-    def perceive(self) -> list[ObjectEstimate]:
-        """Capture one synchronized observation and return object estimates."""
-        if not self.objects:
-            self._request_capture()
+            response = future.result()
+        except Exception as exc:
+            self.get_logger().error(f'GetSceneObjects failed: {exc}')
+            return None
+        if not response.success:
+            return None
+        self.objects = self._to_objects(response.objects)
         return list(self.objects)
+
+    def clear_dirty(self, object_id: str) -> None:
+        if self._clear_future is not None:
+            return
+        if not self.scene_client.service_is_ready():
+            return
+        request = GetSceneObjects.Request()
+        request.include_missing = True
+        request.clear_dirty_id = object_id
+        future = self.scene_client.call_async(request)
+        self._clear_future = future
+        future.add_done_callback(self._clear_done)
+
+    def _clear_done(self, future) -> None:
+        self._clear_future = None
 
     def render_plan(self) -> TaskPlan:
         """Call ``plan_task`` with the current objects and target slots."""
@@ -469,6 +532,12 @@ class TaskNode(Node):
                 f"Object {assignment.object_id} not found."
             )
             return []
+
+        if obj.dirty:
+            self.get_logger().warning(
+                f"{obj.id} moved since last plan; re-planning.")
+            self.clear_dirty(obj.id)
+            obj.dirty = False
 
         if self._grasp_future is None:
 
@@ -599,16 +668,14 @@ class TaskNode(Node):
         assignment = self.plan.current()
         slot = self.slots_by_id[assignment.slot_id]
 
-        if self._verify_slot != assignment.slot_id:
-            self._verify_slot = assignment.slot_id
-            self.objects = []
-        if not self.objects:
-            self._request_capture()
+        objects = self.fetch_objects()
+        if objects is None or not objects:
             return None
 
         target = slot.pose.pose.position
         best_xy = None
         best_z = None
+        best_dist = None
         for cube in self.objects:
             pose = PoseStamped()
             pose.header.frame_id = cube.pose.header.frame_id
@@ -623,7 +690,9 @@ class TaskNode(Node):
                 continue
             p = world.pose.position
             xy = math.hypot(p.x - target.x, p.y - target.y)
-            if best_xy is None or xy < best_xy:
+            dist = math.hypot(xy, p.z - target.z)
+            if best_dist is None or dist < best_dist:
+                best_dist = dist
                 best_xy = xy
                 best_z = abs(p.z - target.z)
 
@@ -633,7 +702,6 @@ class TaskNode(Node):
 
         self.get_logger().info(
             f"Error in slot: xy={best_xy:.3f} m, z={best_z:.3f} m")
-        self._verify_slot = None
         return best_xy < 0.015 and best_z < 0.01
 
     def already_placed(self) -> frozenset[str]:
@@ -674,7 +742,8 @@ class TaskNode(Node):
                             pose=pose, level=level))
         return slots
 
-    def move_line(self, pose, disable_joint_fallback=False) -> bool | None:
+    def move_line(self, pose, disable_joint_fallback=False,
+                  cartesian=True) -> bool | None:
         """Plan and execute a straight-line motion to ``pose``.
         Return None if still in progress, True if successful, False if failed."""
         if self._mv_traj is None:
@@ -686,7 +755,7 @@ class TaskNode(Node):
                 req.position.y = pose.pose.position.y
                 req.position.z = pose.pose.position.z
                 req.orientation = pose.pose.orientation
-                req.cartesian = True
+                req.cartesian = cartesian
                 req.disable_joint_fallback = disable_joint_fallback
                 self._mv_future = self.move_client.call_async(req)
                 return None
@@ -707,6 +776,50 @@ class TaskNode(Node):
             return None
         self._mv_traj = None
         return ok
+
+    def begin_sweep(self, next_state) -> bool:
+        self._sweep_poses = self.build_sweep_poses()
+        self._sweep_index = 0
+        self._sweep_next = next_state
+        return bool(self._sweep_poses)
+
+    def sweep_step(self) -> bool | None:
+        if self._sweep_index >= len(self._sweep_poses):
+            return True
+        ok = self.move_line(self._sweep_poses[self._sweep_index],
+                            cartesian=False)
+        if ok is None:
+            return None
+        if not ok:
+            return False
+        self._sweep_index += 1
+        return None
+
+    def build_sweep_poses(self) -> list[PoseStamped]:
+        if self._sweep_reference is None:
+            try:
+                transform = self.tf_buffer.lookup_transform(
+                    'world', 'fr3_hand_tcp', Time())
+            except Exception as exc:
+                self.get_logger().warning(f"Sweep transform failed: {exc}")
+                return []
+            self._sweep_reference = (
+                transform.transform.translation,
+                transform.transform.rotation)
+        translation, orientation = self._sweep_reference
+        poses = []
+        for lateral, twist in SWEEP_OFFSETS:
+            yaw = Quaternion(x=0.0, y=0.0,
+                             z=math.sin(twist / 2.0),
+                             w=math.cos(twist / 2.0))
+            pose = PoseStamped()
+            pose.header.frame_id = 'world'
+            pose.pose.position.x = translation.x
+            pose.pose.position.y = translation.y + lateral
+            pose.pose.position.z = translation.z
+            pose.pose.orientation = _quaternion_product(yaw, orientation)
+            poses.append(pose)
+        return poses
 
 def main():
     rclpy.init()
