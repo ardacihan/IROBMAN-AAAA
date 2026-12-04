@@ -31,7 +31,7 @@ from student_manipulation_msgs.srv import (PlanDropObject, PlanGraspObject,
                                             SetObjectAttachment)
 
 from .scene import SceneManager
-from .types import (PLACE_CLEARANCE_M, PLACE_TCP_OFFSET_M,
+from .types import (OBJECT_TOPIC, PLACE_CLEARANCE_M, PLACE_TCP_OFFSET_M,
                     ROBOT_ATTACH_LINK, ROBOT_GROUP_NAME, ROBOT_TCP_LINK,
                     ROBOT_TCP_OFFSET_FROM_HAND_M, Grasp, ObjectEstimate,
                     ObjectType, Place, PlanResult)
@@ -149,7 +149,7 @@ class MotionPlanner(Node):
         scene_group = MutuallyExclusiveCallbackGroup()
         plan_group = MutuallyExclusiveCallbackGroup()
         attach_group = MutuallyExclusiveCallbackGroup()
-        self.create_subscription(ObjectArray, '/ground_truth/objects',
+        self.create_subscription(ObjectArray, OBJECT_TOPIC,
                                  self.scene.sync, 10,
                                  callback_group=scene_group)
         self.create_service(PlanGraspObject, '/plan_grasp_object',
@@ -548,8 +548,7 @@ class MotionPlanner(Node):
         plan = self.plan_to_pose(
             request.position, request.orientation, request.cartesian,
             start_state=_request_start_state(request),
-            allow_joint_fallback=not _optional(
-                request, 'disable_joint_fallback', False))
+            allow_joint_fallback=not request.disable_joint_fallback)
         response.success = plan.ok
         response.reason = plan.reason
         if plan.ok:

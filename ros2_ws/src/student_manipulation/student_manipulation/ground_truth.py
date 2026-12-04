@@ -2,11 +2,20 @@ import re
 from threading import Lock
 
 import rclpy
-from geometry_msgs.msg import Pose, PoseArray, TransformStamped
+from geometry_msgs.msg import Pose, PoseArray, PoseStamped, TransformStamped, Vector3
 from rclpy.node import Node
+from student_manipulation_msgs.msg import ObjectArray, ObjectEstimate as ObjectEstimateMsg
 from tf2_msgs.msg import TFMessage
 
+from .types import CUBE_SIZE_M, OBJECT_TOPIC, ObjectEstimate, ObjectType
+
 CUBE = re.compile(r'^cube_(\d+)$')
+CUBE_LABELS = ('red', 'blue', 'green')
+KIND_TO_MSG = {
+    ObjectType.CUBE: ObjectArray.CUBE,
+    ObjectType.DRAWER: ObjectArray.DRAWER,
+    ObjectType.TABLE: ObjectArray.TABLE,
+}
 
 
 class CubeGroundTruth(Node):
@@ -15,6 +24,7 @@ class CubeGroundTruth(Node):
         self.declare_parameter('gz_topic', '/world/franka_table/pose/info')
         self.declare_parameter('frame_id', 'world')
         self.declare_parameter('rate_hz', 30.0)
+        self.declare_parameter('cube_size', CUBE_SIZE_M)
         import gz.transport13 as transport
         from gz.msgs10.pose_v_pb2 import Pose_V
         self._lock = Lock()
@@ -22,6 +32,7 @@ class CubeGroundTruth(Node):
         self._stamp = None
         self._poses = self.create_publisher(PoseArray, '/ground_truth/cubes', 10)
         self._tf = self.create_publisher(TFMessage, '/ground_truth/cube_tf', 10)
+        self._objects = self.create_publisher(ObjectArray, OBJECT_TOPIC, 10)
         self._gz = transport.Node()
         topic = self.get_parameter('gz_topic').value
         if not self._gz.subscribe(Pose_V, topic, self._on_pose_info):
@@ -43,6 +54,51 @@ class CubeGroundTruth(Node):
         with self._lock:
             self._cubes = cubes
             self._stamp = (msg.header.stamp.sec, msg.header.stamp.nsec)
+
+    def estimates(self) -> list[ObjectEstimate]:
+        with self._lock:
+            cubes = list(self._cubes)
+            stamp = self._stamp
+        if stamp is None:
+            return []
+        frame_id = self.get_parameter('frame_id').value
+        size = float(self.get_parameter('cube_size').value)
+        estimates = []
+        for index, name, x, y, z, qx, qy, qz, qw in cubes:
+            pose = PoseStamped()
+            pose.header.frame_id = frame_id
+            pose.header.stamp.sec, pose.header.stamp.nanosec = stamp
+            pose.pose.position.x, pose.pose.position.y = x, y
+            pose.pose.position.z = z
+            pose.pose.orientation.x, pose.pose.orientation.y = qx, qy
+            pose.pose.orientation.z, pose.pose.orientation.w = qz, qw
+            estimates.append(ObjectEstimate(
+                id=name,
+                label=CUBE_LABELS[index % len(CUBE_LABELS)],
+                pose=pose,
+                size=Vector3(x=size, y=size, z=size),
+                kind=ObjectType.CUBE))
+        return estimates
+
+    def _object_array(self, cubes, stamp) -> ObjectArray:
+        frame_id = self.get_parameter('frame_id').value
+        size = float(self.get_parameter('cube_size').value)
+        message = ObjectArray()
+        for index, name, x, y, z, qx, qy, qz, qw in cubes:
+            estimate = ObjectEstimateMsg()
+            estimate.id = name
+            estimate.label = CUBE_LABELS[index % len(CUBE_LABELS)]
+            estimate.pose.header.frame_id = frame_id
+            estimate.pose.header.stamp.sec, estimate.pose.header.stamp.nanosec = stamp
+            estimate.pose.pose.position.x, estimate.pose.pose.position.y = x, y
+            estimate.pose.pose.position.z = z
+            estimate.pose.pose.orientation.x, estimate.pose.pose.orientation.y = qx, qy
+            estimate.pose.pose.orientation.z, estimate.pose.pose.orientation.w = qz, qw
+            estimate.size = Vector3(x=size, y=size, z=size)
+            estimate.kind = KIND_TO_MSG[ObjectType.CUBE]
+            estimate.confidence = 1.0
+            message.objects.append(estimate)
+        return message
 
     def _publish(self):
         with self._lock:
@@ -70,6 +126,7 @@ class CubeGroundTruth(Node):
             transforms.append(transform)
         self._poses.publish(array)
         self._tf.publish(TFMessage(transforms=transforms))
+        self._objects.publish(self._object_array(cubes, stamp))
 
 
 def main():

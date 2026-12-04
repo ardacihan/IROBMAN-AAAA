@@ -1,35 +1,29 @@
 import math
 import os
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import Enum, auto
 
 import rclpy
 from geometry_msgs.msg import PoseStamped
-from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
+from std_srvs.srv import Trigger
 
-from .ground_truth import CubeGroundTruth 
-from student_manipulation_msgs.srv import (PlanDropObject, PlanGraspObject,
-                                           PlanMoveToPose,
+from student_manipulation_msgs.srv import (ExecutePlannedTrajectory,
+                                           PlanDropObject, PlanGraspObject,
+                                           PlanMoveToPose, SetGripper,
                                            SetObjectAttachment)
-from student_manipulation_msgs.msg import (GraspPlan, ObjectArray,
-                                           ObjectEstimate as ObjectEstimateMsg)
+from student_manipulation_msgs.msg import GraspPlan, ObjectArray
 
-from . import execution
-from .types import (ExecutionResult, Grasp, ObjectEstimate, ObjectType,
-                    Place, GRASP_OPENING_M)
+from .types import (OBJECT_TOPIC, ExecutionResult, Grasp, ObjectEstimate,
+                    ObjectType, Place, GRASP_OPENING_M)
 
 import yaml
 from ament_index_python.packages import get_package_share_directory
 
-STRUCTURE_ORIGIN = (0.45, 0.0, 0.8)    
+STRUCTURE_ORIGIN = (0.45, 0.0, 0.8)
 
-from .types import OBJECT_TOPIC
-
-execution.GRIPPER_MOVE_DURATION_S = 1
 JOB_TIMEOUT_S = 40.0
 
 KIND_TO_MSG = {
@@ -37,6 +31,8 @@ KIND_TO_MSG = {
     ObjectType.DRAWER: ObjectArray.DRAWER,
     ObjectType.TABLE: ObjectArray.TABLE,
 }
+
+KIND_FROM_MSG = {value: key for key, value in KIND_TO_MSG.items()}
 
 class TaskState(Enum):
     """States of one complete cube-placement run."""
@@ -154,20 +150,16 @@ def next_state(state: TaskState, ok: bool) -> TaskState:
 
 class TaskNode(Node):
 
-    def __init__(self, perception: CubeGroundTruth):
+    def __init__(self):
         sim = os.environ.get('LAB_MODE', 'sim') == 'sim'
         super().__init__('student_task',
                          parameter_overrides=[Parameter('use_sim_time', value=sim)])
 
-        self.perception = perception
         self._perceive_t0 = None
-        
+        self._capture_requested = False
+
         self.state = TaskState.INIT
         self.plan = TaskPlan()
-
-        self._pool = ThreadPoolExecutor(max_workers=1)
-        self._job = None
-        self._job_started = 0.0
 
         self.grasp_client = self.create_client(PlanGraspObject, '/plan_grasp_object')
         self.grasp_plans = []
@@ -195,15 +187,22 @@ class TaskNode(Node):
         self._drop_future = None
         self.place_plan = None
 
+        self.execute_client = self.create_client(
+            ExecutePlannedTrajectory, '/execute_planned_trajectory')
+        self.gripper_client = self.create_client(SetGripper, '/set_gripper')
+        self.detect_client = self.create_client(
+            Trigger, '/student_task/detect_objects')
+        self._pending = {}
+        self._pending_started = {}
+
         self.slots: list[Slot] = self.build_slots()
         self.slots_by_id = {s.id: s for s in self.slots}
         self.placed: set[str] = set()
 
         self._gripper_ready = False
 
-        self.object_pub = self.create_publisher(ObjectArray, OBJECT_TOPIC, 10)
-        self.create_timer(0.5, self.sync_scene)
-
+        self.create_subscription(ObjectArray, OBJECT_TOPIC,
+                                 self._on_objects, 10)
         self.create_timer(0.02, self.tick)
         self.get_logger().info('-----FSM initialized-----')
 
@@ -221,7 +220,7 @@ class TaskNode(Node):
                         self._perceive_t0 = time.monotonic()
                     if time.monotonic() - self._perceive_t0 < 5.0:
                         return                    
-                    self.get_logger().error("No ground truth detections.")
+                    self.get_logger().error("No object detections.")
                     Failed = True
                 self._perceive_t0 = None
             
@@ -233,12 +232,14 @@ class TaskNode(Node):
             
             case TaskState.COMPUTE_GRASP:
                 if not self._gripper_ready:
-                    ok = self._run(execution.set_gripper, GRASP_OPENING_M)
+                    ok = self._service_step(
+                        'gripper', self.gripper_client,
+                        self._gripper_request(GRASP_OPENING_M))
                     if ok is None:
                         return
                     if ok:
                         self._gripper_ready = True
-                        return                     
+                        return
                     Failed = True
                 else:
                     candidates = self.compute_grasp()
@@ -251,19 +252,24 @@ class TaskNode(Node):
                 Failed = not self.plan_pick()
 
             case TaskState.EXEC_PICK:
-                ok = self._run(self._pick_sequence)
+                ok = self._service_step(
+                    'execute', self.execute_client,
+                    self._trajectory_request(self.pick_approach))
                 if ok is None:
                     return
                 Failed = not ok
 
             case TaskState.APPROACH:
-                ok = self.move_line(self.grasp.tcp_pose)          
+                ok = self.move_line(self.grasp.tcp_pose,
+                                    disable_joint_fallback=True)
                 if ok is None:
                     return
                 Failed = not ok
 
             case TaskState.CLOSE_GRIPPER:
-                ok = self._run(execution.close_gripper, self.grasp)
+                ok = self._service_step(
+                    'gripper', self.gripper_client,
+                    self._gripper_request(self.grasp.close_opening_m))
                 if ok is None:
                     return
                 Failed = not ok
@@ -316,13 +322,17 @@ class TaskNode(Node):
                     self.get_logger().error("No plan found.")
                     Failed = True
                 else:
-                    ok = self._run(execution.execute, self.place_plan.approach_trajectory)
+                    ok = self._service_step(
+                        'execute', self.execute_client,
+                        self._trajectory_request(
+                            self.place_plan.approach_trajectory))
                     if ok is None:
                         return
                     Failed = not ok
 
             case TaskState.DESCEND:
-                ok = self.move_line(self.place_plan.tcp_pose)  
+                ok = self.move_line(self.place_plan.tcp_pose,
+                                    disable_joint_fallback=True)
                 if ok is None:
                     return
                 Failed = not ok
@@ -332,7 +342,10 @@ class TaskNode(Node):
                     self.get_logger().error("No plan found.")
                     Failed = True
                 else:
-                    ok = self._run(execution.set_gripper, self.place_plan.release_opening_m)
+                    ok = self._service_step(
+                        'gripper', self.gripper_client,
+                        self._gripper_request(
+                            self.place_plan.release_opening_m))
                     if ok is None:
                         return
                     Failed = not ok
@@ -378,10 +391,40 @@ class TaskNode(Node):
         
         self.get_logger().info(f'---[STATE]: {self.state}---')
 
+    def _on_objects(self, message) -> None:
+        self.objects = [
+            ObjectEstimate(
+                id=item.id,
+                label=item.label,
+                pose=item.pose,
+                size=item.size,
+                kind=KIND_FROM_MSG.get(item.kind, ObjectType.CUBE),
+                confidence=item.confidence)
+            for item in message.objects
+        ]
+        self._capture_requested = False
+
+    def _request_capture(self) -> None:
+        if self._capture_requested:
+            return
+        if not self.detect_client.service_is_ready():
+            return
+        future = self.detect_client.call_async(Trigger.Request())
+        future.add_done_callback(self._capture_done)
+        self._capture_requested = True
+
+    def _capture_done(self, future) -> None:
+        try:
+            if not future.result().success:
+                self._capture_requested = False
+        except Exception:
+            self._capture_requested = False
+
     def perceive(self) -> list[ObjectEstimate]:
         """Capture one synchronized observation and return object estimates."""
-
-        return self.perception.estimates()
+        if not self.objects:
+            self._request_capture()
+        return list(self.objects)
 
     def render_plan(self) -> TaskPlan:
         """Call ``plan_task`` with the current objects and target slots."""
@@ -471,39 +514,46 @@ class TaskNode(Node):
 
         return candidates
 
-    def _pick_sequence(self) -> ExecutionResult:
-        """Open grasp."""
-        res = execution.set_gripper(self.grasp.opening_m)
-        if not res.ok:
-            return res
-        return execution.execute(self.pick_approach)
+    def _trajectory_request(self, trajectory) -> ExecutePlannedTrajectory.Request:
+        request = ExecutePlannedTrajectory.Request()
+        request.trajectory = trajectory
+        return request
 
-    def _run(self, fn, *args) -> bool | None:
-        """Run fn(*args) in a thread without blocking the tick.
-        None = in progress, True = success, False = failure."""
-        if self._job is None:
-            self._job = self._pool.submit(fn, *args)
-            self._job_started = time.monotonic()
+    def _gripper_request(self, opening_m: float) -> SetGripper.Request:
+        request = SetGripper.Request()
+        request.opening_m = opening_m
+        return request
+
+    def _service_step(self, key, client, request) -> bool | None:
+        future = self._pending.get(key)
+        if future is None:
+            if not client.service_is_ready():
+                return None
+            self._pending[key] = client.call_async(request)
+            self._pending_started[key] = time.monotonic()
             return None
 
-        if not self._job.done():
-            if time.monotonic() - self._job_started > JOB_TIMEOUT_S:
-                self.get_logger().error("Execution exceeded the time limit.")
-                self._job = None
+        if not future.done():
+            if time.monotonic() - self._pending_started[key] > JOB_TIMEOUT_S:
+                future.cancel()
+                self._pending.pop(key, None)
+                self._pending_started.pop(key, None)
+                self.get_logger().error(f"{key} service exceeded the time limit.")
                 return False
+            return None
 
-        job, self._job = self._job, None
+        future = self._pending.pop(key)
+        self._pending_started.pop(key, None)
         try:
-            res = job.result()
+            response = future.result()
         except Exception as exc:
-            self.get_logger().error(f"Execution failed with exception: {exc}")
+            self.get_logger().error(f"{key} service failed: {exc}")
             return False
 
-        self.last_result = res
-        if not res.ok:
-            self.get_logger().error(f"Execution failed: {res.reason}")
-        return res.ok
-
+        if not response.success:
+            self.get_logger().error(f"{key} failed: {response.reason}")
+            return False
+        return True
 
     def plan_pick(self) -> bool:
         if not self.grasp_plans:
@@ -577,18 +627,7 @@ class TaskNode(Node):
                             pose=pose, level=level))
         return slots
 
-    def sync_scene(self) -> None:
-        msg = ObjectArray()
-        for o in self.perception.estimates():
-            m = ObjectEstimateMsg()
-            m.id, m.label = o.id, o.label
-            m.pose, m.size = o.pose, o.size
-            m.kind = KIND_TO_MSG[o.kind]
-            m.confidence = o.confidence
-            msg.objects.append(m)
-        self.object_pub.publish(msg)
-
-    def move_line(self, pose) -> bool | None:
+    def move_line(self, pose, disable_joint_fallback=False) -> bool | None:
         """Plan and execute a straight-line motion to ``pose``.
         Return None if still in progress, True if successful, False if failed."""
         if self._mv_traj is None:
@@ -601,6 +640,7 @@ class TaskNode(Node):
                 req.position.z = pose.pose.position.z
                 req.orientation = pose.pose.orientation
                 req.cartesian = True
+                req.disable_joint_fallback = disable_joint_fallback
                 self._mv_future = self.move_client.call_async(req)
                 return None
             if not self._mv_future.done():
@@ -613,7 +653,9 @@ class TaskNode(Node):
             self._mv_traj = resp.trajectory
             return None
 
-        ok = self._run(execution.execute, self._mv_traj)
+        ok = self._service_step(
+            'execute', self.execute_client,
+            self._trajectory_request(self._mv_traj))
         if ok is None:
             return None
         self._mv_traj = None
@@ -621,17 +663,12 @@ class TaskNode(Node):
 
 def main():
     rclpy.init()
-    perception = CubeGroundTruth()
-    node = TaskNode(perception)
-    executor = SingleThreadedExecutor()
-    executor.add_node(perception)
-    executor.add_node(node)
+    node = TaskNode()
     try:
-        executor.spin()
+        rclpy.spin(node)
     except KeyboardInterrupt:
         pass
     finally:
-        executor.shutdown()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

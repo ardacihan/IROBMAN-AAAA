@@ -2,6 +2,7 @@
 geometry_msgs/Vector3 position
 geometry_msgs/Quaternion orientation
 bool cartesian   # true: straight-line TCP path; false: joint-space path
+bool disable_joint_fallback
 ---
 bool success
 string reason

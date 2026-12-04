@@ -7,6 +7,8 @@ from moveit_msgs.msg import RobotTrajectory
 
 CUBE_SIZE_M = 0.045  # matches cubes_target.yaml and the lab cubes
 
+OBJECT_TOPIC = '/objects'
+
 # Robot model constants (used by planning.py and other modules)
 ROBOT_GROUP_NAME = 'fr3_arm'
 ROBOT_TCP_LINK = 'fr3_hand_tcp'

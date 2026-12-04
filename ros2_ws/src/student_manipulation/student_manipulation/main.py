@@ -2,13 +2,15 @@
 import rclpy
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 
+from .execution_service import MotionExecutor
 from .perception import PerceptionNode
 from .planning import MotionPlanner
+from .task import TaskNode
 
 
 def main():
     rclpy.init()
-    nodes = [PerceptionNode(), MotionPlanner()]
+    nodes = [PerceptionNode(), MotionPlanner(), TaskNode(), MotionExecutor()]
     executor = MultiThreadedExecutor()
     for node in nodes:
         executor.add_node(node)

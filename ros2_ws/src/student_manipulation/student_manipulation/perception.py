@@ -9,7 +9,7 @@ import json
 
 import numpy as np
 import cv2
-from .types import CUBE_SIZE_M, ObjectType, ObjectEstimate
+from .types import CUBE_SIZE_M, OBJECT_TOPIC, ObjectType, ObjectEstimate
 import rclpy
 
 from rclpy.node import Node
@@ -20,6 +20,7 @@ from std_srvs.srv import Trigger
 from sensor_msgs.msg import Image, PointCloud2, CameraInfo
 from cv_bridge import CvBridge
 from geometry_msgs.msg import PoseStamped, Vector3
+from student_manipulation_msgs.msg import ObjectArray, ObjectEstimate as ObjectEstimateMsg
 
 from tf2_ros import Buffer, TransformListener
 from rclpy.duration import Duration
@@ -39,7 +40,7 @@ class PerceptionNode(Node):
     def __init__(self):
 
         sim = os.environ.get('LAB_MODE', 'sim') == 'sim'
-        super().__init__('student_task', parameter_overrides=[Parameter('use_sim_time', value=sim)])
+        super().__init__('student_perception', parameter_overrides=[Parameter('use_sim_time', value=sim)])
 
         self.bridge = CvBridge()
 
@@ -115,6 +116,12 @@ class PerceptionNode(Node):
         self.estimates_pub = self.create_publisher(
             String,
             '/student_task/object_estimates',
+            10
+        )
+
+        self.objects_pub = self.create_publisher(
+            ObjectArray,
+            OBJECT_TOPIC,
             10
         )
 
@@ -583,6 +590,24 @@ class PerceptionNode(Node):
             f"Published {len(objects)} ObjectEstimate(s) on /student_task/object_estimates"
         )
 
+    def publish_object_array(self, objects):
+        message = ObjectArray()
+        kinds = {
+            ObjectType.CUBE: ObjectArray.CUBE,
+            ObjectType.DRAWER: ObjectArray.DRAWER,
+            ObjectType.TABLE: ObjectArray.TABLE,
+        }
+        for obj in objects:
+            estimate = ObjectEstimateMsg()
+            estimate.id = obj.id
+            estimate.label = obj.label
+            estimate.pose = obj.pose
+            estimate.size = obj.size
+            estimate.kind = kinds[obj.kind]
+            estimate.confidence = float(obj.confidence)
+            message.objects.append(estimate)
+        self.objects_pub.publish(message)
+
     def process_batch(self):
         total_start = time.perf_counter()
 
@@ -739,6 +764,7 @@ class PerceptionNode(Node):
 
         object_estimates = self.build_objects_estimates(detections, cloud_header)
         self.publish_object_estimates(object_estimates)
+        self.publish_object_array(object_estimates)
 
         t4 = time.perf_counter()
 
