@@ -30,6 +30,7 @@ setup(
             'task = student_manipulation.task:main',
             'ground_truth = student_manipulation.ground_truth:main',
             'main = student_manipulation.main:main',
+            'execution = student_manipulation.execution_service:main',
         ],
     },
 )

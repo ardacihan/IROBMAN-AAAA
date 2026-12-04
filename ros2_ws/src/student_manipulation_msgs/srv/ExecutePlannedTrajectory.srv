@@ -1,0 +1,5 @@
+# Run a planned arm trajectory and answer when the controller has finished.
+moveit_msgs/RobotTrajectory trajectory
+---
+bool success
+string reason
