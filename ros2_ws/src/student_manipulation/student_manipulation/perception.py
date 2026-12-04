@@ -22,7 +22,7 @@ from cv_bridge import CvBridge
 from geometry_msgs.msg import PoseStamped, Vector3
 from student_manipulation_msgs.msg import ObjectArray, ObjectEstimate as ObjectEstimateMsg
 
-from tf2_ros import Buffer, TransformListener
+from tf2_ros import Buffer, TransformException, TransformListener
 from rclpy.duration import Duration
 from scipy.spatial.transform import Rotation
 
@@ -344,15 +344,29 @@ class PerceptionNode(Node):
         return colors[color_name]
 
 
+    def _lookup_transform(self, target, source, stamp=None):
+        try:
+            return self.tf_buffer.lookup_transform(
+                target, source,
+                stamp if stamp is not None else rclpy.time.Time(),
+                timeout=Duration(seconds=1.0)
+            )
+        except TransformException:
+            if stamp is None:
+                raise
+            return self.tf_buffer.lookup_transform(
+                target, source, rclpy.time.Time(),
+                timeout=Duration(seconds=1.0)
+            )
+
     def transform_points_to_base(self, points_camera, header):
         if points_camera.shape[0] == 0:
             return np.empty((0, 3), dtype=np.float32)
 
-        transform = self.tf_buffer.lookup_transform(
+        transform = self._lookup_transform(
             'fr3_link0',
             header.frame_id,
-            rclpy.time.Time.from_msg(header.stamp),
-            timeout=Duration(seconds=1.0)
+            rclpy.time.Time.from_msg(header.stamp)
         )
 
         tr = transform.transform.translation
@@ -378,11 +392,10 @@ class PerceptionNode(Node):
             )
             return None
 
-        transform = self.tf_buffer.lookup_transform(
+        transform = self._lookup_transform(
             'fr3_link0',
             header.frame_id,
-            rclpy.time.Time.from_msg(header.stamp),
-            timeout=Duration(seconds=1.0)
+            rclpy.time.Time.from_msg(header.stamp)
         )
 
         tr = transform.transform.translation
@@ -517,31 +530,28 @@ class PerceptionNode(Node):
 
             q = Rotation.from_euler('z', yaw).as_quat()
 
-            object_estimate = ObjectEstimate()
-            object_estimate.id = detection["id"]
-            object_estimate.label = detection["color"]
-            object_estimate.size = Vector3(
-                x=float(CUBE_SIZE_M),
-                y=float(CUBE_SIZE_M),
-                z=float(CUBE_SIZE_M)
-            )
-            object_estimate.kind = ObjectType.CUBE
-
             pose = PoseStamped()
             pose.header.frame_id = "fr3_link0"
             pose.header.stamp = header.stamp
 
             pose.pose.position.x = float(center[0])
             pose.pose.position.y = float(center[1])
-            pose.pose.position.z = float(center[2])
+            pose.pose.position.z = float(center[2] - CUBE_SIZE_M / 2)
 
             pose.pose.orientation.x = float(q[0])
             pose.pose.orientation.y = float(q[1])
             pose.pose.orientation.z = float(q[2])
             pose.pose.orientation.w = float(q[3])
 
-            object_estimate.pose = pose
-            objects.append(object_estimate)
+            objects.append(ObjectEstimate(
+                id=detection["id"],
+                label=detection["color"],
+                pose=pose,
+                size=Vector3(
+                    x=float(CUBE_SIZE_M),
+                    y=float(CUBE_SIZE_M),
+                    z=float(CUBE_SIZE_M)),
+                kind=ObjectType.CUBE))
 
         return objects
 
@@ -619,7 +629,7 @@ class PerceptionNode(Node):
         transform_ready = self.tf_buffer.can_transform(
             'fr3_link0',
             cloud_header.frame_id,
-            rclpy.time.Time.from_msg(cloud_header.stamp),
+            rclpy.time.Time(),
             timeout=Duration(seconds=1.0)
         )
 

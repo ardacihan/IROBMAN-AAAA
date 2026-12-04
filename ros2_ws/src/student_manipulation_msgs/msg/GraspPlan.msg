@@ -3,3 +3,5 @@ Grasp grasp
 geometry_msgs/PoseStamped pre_pose
 bool feasible
 moveit_msgs/RobotTrajectory approach_trajectory
+moveit_msgs/RobotTrajectory descend_trajectory
+moveit_msgs/RobotTrajectory retreat_trajectory

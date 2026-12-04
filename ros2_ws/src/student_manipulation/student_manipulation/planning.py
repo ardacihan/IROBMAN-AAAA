@@ -10,14 +10,15 @@ Grasps are reported feasible only after the collision-sensitive descent works:
 The MoveIt planning-scene mirror and attach/detach state live in ``scene.py``.
 """
 import time
+from copy import deepcopy
 from threading import Event, Lock, Thread
 
 import rclpy
 from builtin_interfaces.msg import Duration
 from geometry_msgs.msg import Pose, PoseStamped, Quaternion, Vector3
-from moveit_msgs.msg import (Constraints, JointConstraint, MoveItErrorCodes,
-                             OrientationConstraint, PositionConstraint,
-                             RobotState)
+from moveit_msgs.msg import (Constraints, JointConstraint,
+                             MoveItErrorCodes, OrientationConstraint,
+                             PositionConstraint, RobotState, RobotTrajectory)
 from moveit_msgs.srv import GetCartesianPath, GetMotionPlan, GetPositionIK
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
@@ -29,6 +30,7 @@ from student_manipulation_msgs.msg import ObjectArray
 from student_manipulation_msgs.srv import (PlanDropObject, PlanGraspObject,
                                             PlanMoveToPose,
                                             SetObjectAttachment)
+from trajectory_msgs.msg import JointTrajectoryPoint
 
 from .scene import SceneManager
 from .types import (OBJECT_TOPIC, PLACE_CLEARANCE_M, PLACE_TCP_OFFSET_M,
@@ -108,6 +110,34 @@ def _lifted_pose(source: PoseStamped, orientation: Quaternion,
 def _down() -> Vector3:
     """Top-down approach direction."""
     return Vector3(x=0.0, y=0.0, z=-1.0)
+
+
+def _reverse_trajectory(trajectory: RobotTrajectory) -> RobotTrajectory:
+    """Reverse a trajectory so it retraces the same joint path."""
+    reversed_trajectory = deepcopy(trajectory)
+    points = reversed_trajectory.joint_trajectory.points
+    if not points:
+        return reversed_trajectory
+    times = [point.time_from_start.sec + point.time_from_start.nanosec * 1e-9
+             for point in points]
+    total = times[-1]
+    reversed_points = []
+    for point, time in zip(reversed(points), reversed(times)):
+        reversed_point = JointTrajectoryPoint()
+        reversed_point.positions = list(point.positions)
+        reversed_point.velocities = [-value for value in point.velocities]
+        reversed_point.accelerations = [-value
+                                        for value in point.accelerations]
+        remaining = total - time
+        reversed_point.time_from_start.sec = int(remaining)
+        reversed_point.time_from_start.nanosec = int(
+            (remaining - int(remaining)) * 1e9)
+        reversed_points.append(reversed_point)
+    for point in (reversed_points[0], reversed_points[-1]):
+        point.velocities = [0.0] * len(point.positions)
+        point.accelerations = [0.0] * len(point.positions)
+    reversed_trajectory.joint_trajectory.points = reversed_points
+    return reversed_trajectory
 
 
 class MotionPlanner(Node):
@@ -389,6 +419,8 @@ class MotionPlanner(Node):
             plan.feasible = True
             plan.approach_trajectory = approach.trajectory
             _set_if_present(plan, 'descend_trajectory', descend.trajectory)
+            _set_if_present(plan, 'retreat_trajectory',
+                            _reverse_trajectory(descend.trajectory))
             feasible += 1
         return plans, feasible, reason
 
@@ -538,6 +570,8 @@ class MotionPlanner(Node):
         response.release_opening_m = place.opening_m
         response.approach_trajectory = approach.trajectory
         _set_if_present(response, 'descend_trajectory', descend.trajectory)
+        _set_if_present(response, 'retreat_trajectory',
+                        _reverse_trajectory(descend.trajectory))
         self.get_logger().info(
             f'plan_drop_object {request.slot_id}: '
             f'{time.monotonic() - started:.2f} s')

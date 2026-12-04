@@ -5,9 +5,13 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 
 import rclpy
+import tf2_geometry_msgs
+import tf2_ros
 from geometry_msgs.msg import PoseStamped
+from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.parameter import Parameter
+from rclpy.time import Time
 from std_srvs.srv import Trigger
 
 from student_manipulation_msgs.srv import (ExecutePlannedTrajectory,
@@ -22,7 +26,7 @@ from .types import (OBJECT_TOPIC, ExecutionResult, Grasp, ObjectEstimate,
 import yaml
 from ament_index_python.packages import get_package_share_directory
 
-STRUCTURE_ORIGIN = (0.45, 0.0, 0.8)
+STRUCTURE_ORIGIN = (0.45, 0.25, 0.8)
 
 JOB_TIMEOUT_S = 40.0
 
@@ -169,6 +173,7 @@ class TaskNode(Node):
         self.pick_plan: GraspPlan | None = None
         self.pick_approach = None
         self.pick_descend = None
+        self.pick_retreat = None
 
         self.grasp: Grasp | None = None
         self.place: Place | None = None
@@ -200,6 +205,10 @@ class TaskNode(Node):
         self.placed: set[str] = set()
 
         self._gripper_ready = False
+        self._verify_slot = None
+
+        self.tf_buffer = tf2_ros.Buffer()
+        self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
 
         self.create_subscription(ObjectArray, OBJECT_TOPIC,
                                  self._on_objects, 10)
@@ -260,8 +269,9 @@ class TaskNode(Node):
                 Failed = not ok
 
             case TaskState.APPROACH:
-                ok = self.move_line(self.grasp.tcp_pose,
-                                    disable_joint_fallback=True)
+                ok = self._service_step(
+                    'execute', self.execute_client,
+                    self._trajectory_request(self.pick_descend))
                 if ok is None:
                     return
                 Failed = not ok
@@ -286,7 +296,9 @@ class TaskNode(Node):
                 Failed = not self._attach_future.result().success
                 self._attach_future = None
             case TaskState.LIFT:
-                ok = self.move_line(self.pick_plan.pre_pose)     
+                ok = self._service_step(
+                    'execute', self.execute_client,
+                    self._trajectory_request(self.pick_retreat))
                 if ok is None:
                     return
                 Failed = not ok
@@ -331,8 +343,10 @@ class TaskNode(Node):
                     Failed = not ok
 
             case TaskState.DESCEND:
-                ok = self.move_line(self.place_plan.tcp_pose,
-                                    disable_joint_fallback=True)
+                ok = self._service_step(
+                    'execute', self.execute_client,
+                    self._trajectory_request(
+                        self.place_plan.descend_trajectory))
                 if ok is None:
                     return
                 Failed = not ok
@@ -366,19 +380,24 @@ class TaskNode(Node):
                 self._detach_future = None
     
             case TaskState.RETREAT:
-                ok = self.move_line(self.place_plan.pre_pose)    
+                ok = self._service_step(
+                    'execute', self.execute_client,
+                    self._trajectory_request(
+                        self.place_plan.retreat_trajectory))
                 if ok is None:
                     return
                 Failed = not ok
 
             case(TaskState.VERIFY):
-                if not self.verify():
+                result = self.verify()
+                if result is None:
+                    return
+                if not result:
                     Failed = True
                 else:
                     self.finish_transfer()
-                    self.objects = self.perceive()
                     if self.plan.current() is not None:
-                        self.state = TaskState.COMPUTE_GRASP   
+                        self.state = TaskState.COMPUTE_GRASP
                         return
                     else:
                         self.get_logger().info("All tasks completed successfully.")
@@ -571,25 +590,51 @@ class TaskNode(Node):
             close_opening_m=g.close_opening_m, attach_link=g.attach_link)
         self.pick_plan = plan
         self.pick_approach = plan.approach_trajectory
+        self.pick_descend = plan.descend_trajectory
+        self.pick_retreat = plan.retreat_trajectory
         return True
 
-    def verify(self) -> bool:
+    def verify(self) -> bool | None:
         """Check whether the last transfer achieved its goal."""
         assignment = self.plan.current()
         slot = self.slots_by_id[assignment.slot_id]
 
-        cube = next((o for o in self.perceive()
-                    if o.id == assignment.object_id), None)
-        if cube is None:
-            self.get_logger().error(f"{assignment.object_id} was not seen.")
+        if self._verify_slot != assignment.slot_id:
+            self._verify_slot = assignment.slot_id
+            self.objects = []
+        if not self.objects:
+            self._request_capture()
+            return None
+
+        target = slot.pose.pose.position
+        best_xy = None
+        best_z = None
+        for cube in self.objects:
+            pose = PoseStamped()
+            pose.header.frame_id = cube.pose.header.frame_id
+            pose.header.stamp = Time().to_msg()
+            pose.pose = cube.pose.pose
+            try:
+                world = self.tf_buffer.transform(
+                    pose, slot.pose.header.frame_id,
+                    timeout=Duration(seconds=1.0))
+            except Exception as exc:
+                self.get_logger().warning(f"verify transform failed: {exc}")
+                continue
+            p = world.pose.position
+            xy = math.hypot(p.x - target.x, p.y - target.y)
+            if best_xy is None or xy < best_xy:
+                best_xy = xy
+                best_z = abs(p.z - target.z)
+
+        if best_xy is None:
+            self.get_logger().error("No object detections.")
             return False
 
-        p = cube.pose.pose.position
-        s = slot.pose.pose.position
-        erro_xy = math.hypot(p.x - s.x, p.y - s.y)
-        erro_z = abs(p.z - s.z)
-        self.get_logger().info(f"Error in slot: xy={erro_xy:.3f} m, z={erro_z:.3f} m")
-        return erro_xy < 0.015 and erro_z < 0.01
+        self.get_logger().info(
+            f"Error in slot: xy={best_xy:.3f} m, z={best_z:.3f} m")
+        self._verify_slot = None
+        return best_xy < 0.015 and best_z < 0.01
 
     def already_placed(self) -> frozenset[str]:
         return frozenset(self.placed)
@@ -602,6 +647,8 @@ class TaskNode(Node):
         self.grasp_plans = []
         self.pick_plan = None
         self.pick_approach = None
+        self.pick_descend = None
+        self.pick_retreat = None
         self.place_plan = None
 
     def build_slots(self) -> list[Slot]:

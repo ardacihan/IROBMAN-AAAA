@@ -10,3 +10,5 @@ geometry_msgs/PoseStamped pre_pose
 geometry_msgs/PoseStamped tcp_pose
 float64 release_opening_m
 moveit_msgs/RobotTrajectory approach_trajectory
+moveit_msgs/RobotTrajectory descend_trajectory
+moveit_msgs/RobotTrajectory retreat_trajectory
