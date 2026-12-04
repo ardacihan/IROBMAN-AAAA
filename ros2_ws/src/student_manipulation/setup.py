@@ -25,10 +25,11 @@ setup(
     entry_points={
         'console_scripts': [
             'perception = student_manipulation.perception:main',
-            'ground_truth = student_manipulation.ground_truth:main',
-            'task = student_manipulation.task:main',
+            'perception_nn = student_manipulation.perception_nn:main',
             'planning = student_manipulation.planning:main',
-            'execution = student_manipulation.execution:main',
+            'task = student_manipulation.task:main',
+            'ground_truth = student_manipulation.ground_truth:main',
+            'main = student_manipulation.main:main',
         ],
     },
 )

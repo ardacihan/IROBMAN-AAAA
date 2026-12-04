@@ -1,23 +1,11 @@
 """Data structures shared by the perception, planning and execution layers."""
-import math
 from dataclasses import dataclass
 from enum import Enum
 
 from geometry_msgs.msg import PoseStamped, Vector3
 from moveit_msgs.msg import RobotTrajectory
 
-CUBE_SIZE_M = 0.045  # spawn_scene.py and cubes_target.yaml
-
-# Motion planning parameters (used by planning.py)
-MOTION_PLANNING_NUM_PLAN_ATTEMPTS = 1
-MOTION_PLANNING_ALLOWED_PLAN_TIME = 1.0
-MOTION_PLANNING_VEL_SCALING_FACTOR = 1.0
-MOTION_PLANNING_ACC_SCALING_FACTOR = 1.0
-MOTION_PLANNING_GOAL_TOLERANCE_M = 0.005
-MOTION_PLANNING_ORIENTATION_TOLERANCE = 0.1
-MOTION_PLANNING_CARTESIAN_MAX_STEP_M = 0.01
-MOTION_PLANNING_CARTESIAN_JUMP_THRESHOLD = 0.0
-MOTION_PLANNING_CARTESIAN_MIN_FRACTION = 0.999
+CUBE_SIZE_M = 0.045  # matches cubes_target.yaml and the lab cubes
 
 # Robot model constants (used by planning.py and other modules)
 ROBOT_GROUP_NAME = 'fr3_arm'
@@ -27,31 +15,16 @@ ROBOT_ATTACH_LINK = 'fr3_hand'
 ROBOT_TOUCH_LINKS = ['fr3_hand', 'fr3_hand_tcp', 'fr3_link8',
                      'fr3_leftfinger', 'fr3_rightfinger']
 
-# Stacking demo: each tower is red (bottom), blue (middle), green (top).
-# These are also used by stack.py and task.py
-STACK_COLOR_ORDER = ('red', 'blue', 'green')
-STACK_TOWER_COUNT = 4
-
-# Grasp parameters (used by Grasp dataclass and stack.py)
-GRASP_ORIENTATION_COUNT = 4
+# Grasp parameters (used by the Grasp dataclass)
 GRASP_PRE_OFFSET_M = 0.20
 GRASP_OPENING_M = 0.07
 GRASP_CLOSE_OPENING_M = 0.04
 
-# Place parameters (used by Place dataclass and task.py)
+# Place parameters (used by the Place dataclass)
 PLACE_TCP_OFFSET_M = ROBOT_TCP_OFFSET_FROM_HAND_M
 PLACE_PRE_OFFSET_M = 0.20  # pre-place height, also used for the retreat
 PLACE_OPENING_M = 0.08
 PLACE_CLEARANCE_M = 0.005  # release the cube just above its slot
-
-# Cube labelling
-SCENE_UPDATE_TIMEOUT_S = 5.0
-SCENE_CUBE_YAW_LIMIT_RAD = math.pi / 4
-
-
-def cube_label(index: int) -> str:
-    """Colour of cube ``index``: red, blue, green, then repeat."""
-    return STACK_COLOR_ORDER[index % len(STACK_COLOR_ORDER)]
 
 
 class ObjectType(Enum):
@@ -75,6 +48,12 @@ class PlanResult:
     ok: bool
     trajectory: RobotTrajectory | None = None
     error_code: int = 0
+    reason: str = ''
+
+
+@dataclass
+class ExecutionResult:
+    ok: bool
     reason: str = ''
 
 

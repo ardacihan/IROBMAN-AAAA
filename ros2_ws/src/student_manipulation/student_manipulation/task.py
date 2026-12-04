@@ -7,65 +7,7 @@ from geometry_msgs.msg import PoseStamped
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 
-from .types import ObjectEstimate
-
-from dataclasses import dataclass, field
-from enum import Enum, auto
-
-
-class TaskState(Enum):
-    """States of one complete cube-placement run."""
-    INIT = auto()
-    PERCEIVE = auto()
-    PLAN_TASK = auto()
-    COMPUTE_GRASP = auto()
-    PLAN_PICK = auto()
-    EXEC_PICK = auto()
-    APPROACH = auto()
-    CLOSE_GRIPPER = auto()
-    ATTACH = auto()
-    LIFT = auto()
-    PLAN_PLACE = auto()
-    EXEC_PLACE = auto()
-    DESCEND = auto()
-    OPEN_GRIPPER = auto()
-    DETACH = auto()
-    RETREAT = auto()
-    VERIFY = auto()
-    DONE = auto()
-    FAILED = auto()
-
-
-@dataclass
-class Slot:
-    """One target cube position, with a stable id."""
-    id: str                    # e.g. "tower_a_bottom"
-    label: str                 # colour expected in this slot, e.g. "red"
-    pose: PoseStamped          # desired cube centre in world
-    level: int = 0             # 0 = bottom of a tower
-
-
-@dataclass
-class Assignment:
-    object_id: str             # ObjectEstimate.id to pick
-    slot_id: str               # Slot.id to fill
-
-
-@dataclass
-class TaskPlan:
-    assignments: list[Assignment] = field(default_factory=list)
-    next_index: int = 0
-
-    def current(self) -> Assignment | None:
-        """Return the transfer currently being executed, if any."""
-        if self.next_index >= len(self.assignments):
-            return None
-        return self.assignments[self.next_index]
-
-    def advance(self) -> None:
-        """Mark the current transfer as complete."""
-        self.next_index += 1
-
+from .types import ExecutionResult, Grasp, ObjectEstimate, Place
 
 
 class TaskState(Enum):
